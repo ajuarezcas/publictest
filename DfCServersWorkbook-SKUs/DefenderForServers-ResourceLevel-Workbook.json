@@ -1,0 +1,393 @@
+{
+  "version": "Notebook/1.0",
+  "items": [
+    {
+      "type": 1,
+      "content": {
+        "json": "## Microsoft Defender for Servers - Resource Level Inventory\n\nThis workbook displays all compute resources (Virtual Machines, VM Scale Sets, and Arc-enabled servers) with their Defender for Servers plan configuration at the resource level.\n\n---"
+      },
+      "name": "text - title"
+    },
+    {
+      "type": 9,
+      "content": {
+        "version": "KqlParameterItem/1.0",
+        "parameters": [
+          {
+            "id": "b859a03f-2283-4ca0-b2c0-0d6b7d7e4a5f",
+            "version": "KqlParameterItem/1.0",
+            "name": "Subscriptions",
+            "type": 6,
+            "isRequired": true,
+            "multiSelect": true,
+            "quote": "'",
+            "delimiter": ",",
+            "typeSettings": {
+              "additionalResourceOptions": [
+                "value::all"
+              ],
+              "includeAll": true,
+              "showDefault": false
+            },
+            "timeContext": {
+              "durationMs": 86400000
+            },
+            "defaultValue": "value::all",
+            "value": [
+              "value::all"
+            ]
+          },
+          {
+            "id": "8c4c5f9d-3b2a-4e1f-9c8d-7a6b5c4d3e2f",
+            "version": "KqlParameterItem/1.0",
+            "name": "ResourceType",
+            "label": "Resource Type",
+            "type": 2,
+            "isRequired": true,
+            "multiSelect": true,
+            "quote": "'",
+            "delimiter": ",",
+            "typeSettings": {
+              "additionalResourceOptions": [
+                "value::all"
+              ],
+              "showDefault": false
+            },
+            "jsonData": "[\"Microsoft.Compute/virtualMachines\", \"Microsoft.Compute/virtualMachineScaleSets\", \"Microsoft.HybridCompute/machines\"]",
+            "timeContext": {
+              "durationMs": 86400000
+            },
+            "defaultValue": "value::all",
+            "value": [
+              "value::all"
+            ]
+          },
+          {
+            "id": "1f2e3d4c-5b6a-7c8d-9e0f-1a2b3c4d5e6f",
+            "version": "KqlParameterItem/1.0",
+            "name": "ResourceGroup",
+            "label": "Resource Group",
+            "type": 2,
+            "isRequired": false,
+            "multiSelect": true,
+            "quote": "'",
+            "delimiter": ",",
+            "query": "Resources\n| where type in ('microsoft.compute/virtualmachines', 'microsoft.compute/virtualmachinescalesets', 'microsoft.hybridcompute/machines')\n| distinct resourceGroup\n| order by resourceGroup asc",
+            "crossComponentResources": [
+              "{Subscriptions}"
+            ],
+            "typeSettings": {
+              "additionalResourceOptions": [
+                "value::all"
+              ],
+              "showDefault": false
+            },
+            "timeContext": {
+              "durationMs": 86400000
+            },
+            "queryType": 1,
+            "resourceType": "microsoft.resourcegraph/resources",
+            "value": [
+              "value::all"
+            ]
+          }
+        ],
+        "style": "pills",
+        "queryType": 1,
+        "resourceType": "microsoft.resourcegraph/resources"
+      },
+      "name": "parameters - filters"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "// Get all compute resources with pricing info\nResources\n| where type =~ 'microsoft.compute/virtualmachines' \n    or type =~ 'microsoft.compute/virtualmachinescalesets' \n    or type =~ 'microsoft.hybridcompute/machines'\n| where resourceGroup in ({ResourceGroup}) or '*' in ({ResourceGroup})\n| extend resourceType = case(\n    type =~ 'microsoft.compute/virtualmachines', 'Virtual Machine',\n    type =~ 'microsoft.compute/virtualmachinescalesets', 'VM Scale Set',\n    type =~ 'microsoft.hybridcompute/machines', 'Arc-enabled Server',\n    type\n)\n// Get all pricing info in one join\n| join kind=leftouter (\n    securityresources\n    | where type =~ 'microsoft.security/pricings'\n    | where name =~ 'VirtualMachines'\n    | extend pricingSubscriptionId = tostring(split(id, '/')[2])\n    | extend idLength = array_length(split(id, '/'))\n    | extend isSubscriptionLevel = (idLength <= 7)\n    | extend targetResourceId = iff(isSubscriptionLevel, '', tolower(substring(id, 0, indexof(id, '/providers/Microsoft.Security'))))\n    | extend pricingTier = tostring(properties.pricingTier)\n    | extend subPlan = tostring(properties.subPlan)\n    | project pricingSubscriptionId, targetResourceId, isSubscriptionLevel, pricingTier, subPlan\n) on $left.subscriptionId == $right.pricingSubscriptionId\n// Determine if this pricing applies to this resource\n| extend appliesToResource = (targetResourceId == '' or tolower(id) == targetResourceId)\n| where appliesToResource\n| extend isExplicit = (targetResourceId != '')\n// Get effective values\n| summarize \n    effectiveTier = take_anyif(pricingTier, isExplicit == true),\n    effectiveSubPlan = take_anyif(subPlan, isExplicit == true),\n    subTier = take_anyif(pricingTier, isExplicit == false),\n    subSubPlan = take_anyif(subPlan, isExplicit == false),\n    hasExplicit = max(toint(isExplicit)),\n    resourceTags = take_any(tags)\n    by id, name, type, resourceGroup, subscriptionId, location\n| extend finalTier = iff(isnotempty(effectiveTier), effectiveTier, subTier)\n| extend finalSubPlan = iff(isnotempty(effectiveSubPlan), effectiveSubPlan, subSubPlan)\n| extend resourceType = case(\n    type =~ 'microsoft.compute/virtualmachines', 'Virtual Machine',\n    type =~ 'microsoft.compute/virtualmachinescalesets', 'VM Scale Set',\n    type =~ 'microsoft.hybridcompute/machines', 'Arc-enabled Server',\n    type\n)\n// Classify the plan\n| extend DefenderPlan = case(\n    isempty(finalTier), 'Not Configured',\n    finalTier =~ 'Free', 'Off (Free)',\n    finalTier =~ 'Standard' and finalSubPlan =~ 'P2', 'Plan 2 (P2)',\n    finalTier =~ 'Standard' and finalSubPlan =~ 'P1', 'Plan 1 (P1)',\n    finalTier =~ 'Standard', 'Plan 1 (P1)',\n    'Unknown'\n)\n| extend PricingTier = iff(isempty(finalTier), 'Not Configured', finalTier)\n| extend SubPlan = iff(isempty(finalSubPlan), 'N/A', finalSubPlan)\n| extend ExplicitConfig = iff(hasExplicit == 1, 'Yes (Resource)', iff(isnotempty(finalTier), 'No (Subscription)', 'Not Configured'))\n// Project final columns\n| project \n    ResourceName = name,\n    ResourceType = resourceType,\n    ResourceGroup = resourceGroup,\n    Subscription = subscriptionId,\n    Location = location,\n    DefenderPlan,\n    PricingTier,\n    SubPlan,\n    ExplicitConfig,\n    Tags = resourceTags,\n    ResourceId = id\n| order by ResourceType asc, ResourceGroup asc, ResourceName asc",
+        "size": 0,
+        "title": "Defender for Servers - Resource Level Configuration",
+        "noDataMessage": "No compute resources found in the selected subscription(s) and resource group(s).",
+        "noDataMessageStyle": 3,
+        "exportFieldName": "ResourceId",
+        "exportParameterName": "SelectedResource",
+        "showExportToExcel": true,
+        "queryType": 1,
+        "resourceType": "microsoft.resourcegraph/resources",
+        "crossComponentResources": [
+          "{Subscriptions}"
+        ],
+        "gridSettings": {
+          "formatters": [
+            {
+              "columnMatch": "ResourceName",
+              "formatter": 13,
+              "formatOptions": {
+                "linkTarget": "Resource",
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "ResourceType",
+              "formatter": 1,
+              "formatOptions": {
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "ResourceGroup",
+              "formatter": 14,
+              "formatOptions": {
+                "linkTarget": null,
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "Subscription",
+              "formatter": 15,
+              "formatOptions": {
+                "linkTarget": null,
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "Location",
+              "formatter": 17,
+              "formatOptions": {
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "DefenderPlan",
+              "formatter": 18,
+              "formatOptions": {
+                "thresholdsOptions": "icons",
+                "thresholdsGrid": [
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "Plan 2",
+                    "representation": "success",
+                    "text": "{0}{1}"
+                  },
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "Plan 1",
+                    "representation": "2",
+                    "text": "{0}{1}"
+                  },
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "Off",
+                    "representation": "disabled",
+                    "text": "{0}{1}"
+                  },
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "Not Configured",
+                    "representation": "warning",
+                    "text": "{0}{1}"
+                  },
+                  {
+                    "operator": "Default",
+                    "thresholdValue": null,
+                    "representation": "unknown",
+                    "text": "{0}{1}"
+                  }
+                ],
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "PricingTier",
+              "formatter": 1,
+              "formatOptions": {
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "SubPlan",
+              "formatter": 1,
+              "formatOptions": {
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "ExplicitConfig",
+              "formatter": 18,
+              "formatOptions": {
+                "thresholdsOptions": "icons",
+                "thresholdsGrid": [
+                  {
+                    "operator": "==",
+                    "thresholdValue": "Yes",
+                    "representation": "success",
+                    "text": "{0}{1}"
+                  },
+                  {
+                    "operator": "==",
+                    "thresholdValue": "No",
+                    "representation": "Unavailable",
+                    "text": "{0}{1}"
+                  },
+                  {
+                    "operator": "Default",
+                    "thresholdValue": null,
+                    "representation": "unknown",
+                    "text": "{0}{1}"
+                  }
+                ],
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "Tags",
+              "formatter": 7,
+              "formatOptions": {
+                "linkTarget": "CellDetails",
+                "linkLabel": "View Tags",
+                "showIcon": true
+              }
+            },
+            {
+              "columnMatch": "ResourceId",
+              "formatter": 5,
+              "formatOptions": {
+                "showIcon": true
+              }
+            }
+          ],
+          "filter": true,
+          "sortBy": [
+            {
+              "itemKey": "$gen_thresholds_DefenderPlan_6",
+              "sortOrder": 2
+            }
+          ],
+          "labelSettings": [
+            {
+              "columnId": "ResourceName",
+              "label": "Resource Name"
+            },
+            {
+              "columnId": "ResourceType",
+              "label": "Resource Type"
+            },
+            {
+              "columnId": "ResourceGroup",
+              "label": "Resource Group"
+            },
+            {
+              "columnId": "Subscription",
+              "label": "Subscription ID"
+            },
+            {
+              "columnId": "DefenderPlan",
+              "label": "Defender Plan"
+            },
+            {
+              "columnId": "PricingTier",
+              "label": "Pricing Tier"
+            },
+            {
+              "columnId": "SubPlan",
+              "label": "Sub-Plan"
+            },
+            {
+              "columnId": "ExplicitConfig",
+              "label": "Explicit Resource Config"
+            },
+            {
+              "columnId": "ResourceId",
+              "label": "Resource ID"
+            }
+          ]
+        },
+        "sortBy": [
+          {
+            "itemKey": "$gen_thresholds_DefenderPlan_6",
+            "sortOrder": 2
+          }
+        ]
+      },
+      "name": "query - resource inventory"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "// Summary statistics\nResources\n| where type =~ 'microsoft.compute/virtualmachines' \n    or type =~ 'microsoft.compute/virtualmachinescalesets' \n    or type =~ 'microsoft.hybridcompute/machines'\n| where resourceGroup in ({ResourceGroup}) or '*' in ({ResourceGroup})\n// Get all pricing info\n| join kind=leftouter (\n    securityresources\n    | where type =~ 'microsoft.security/pricings'\n    | where name =~ 'VirtualMachines'\n    | extend pricingSubscriptionId = tostring(split(id, '/')[2])\n    | extend idLength = array_length(split(id, '/'))\n    | extend isSubscriptionLevel = (idLength <= 7)\n    | extend targetResourceId = iff(isSubscriptionLevel, '', tolower(substring(id, 0, indexof(id, '/providers/Microsoft.Security'))))\n    | extend pricingTier = tostring(properties.pricingTier)\n    | extend subPlan = tostring(properties.subPlan)\n    | project pricingSubscriptionId, targetResourceId, isSubscriptionLevel, pricingTier, subPlan\n) on $left.subscriptionId == $right.pricingSubscriptionId\n| extend appliesToResource = (targetResourceId == '' or tolower(id) == targetResourceId)\n| where appliesToResource\n| extend isExplicit = (targetResourceId != '')\n| summarize \n    effectiveTier = take_anyif(pricingTier, isExplicit == true),\n    effectiveSubPlan = take_anyif(subPlan, isExplicit == true),\n    subTier = take_anyif(pricingTier, isExplicit == false),\n    subSubPlan = take_anyif(subPlan, isExplicit == false)\n    by id\n| extend finalTier = iff(isnotempty(effectiveTier), effectiveTier, subTier)\n| extend finalSubPlan = iff(isnotempty(effectiveSubPlan), effectiveSubPlan, subSubPlan)\n| extend DefenderPlan = case(\n    isempty(finalTier), 'Not Configured',\n    finalTier =~ 'Free', 'Off (Free)',\n    finalTier =~ 'Standard' and finalSubPlan =~ 'P2', 'Plan 2 (P2)',\n    finalTier =~ 'Standard', 'Plan 1 (P1)',\n    'Unknown'\n)\n| summarize Count = count() by DefenderPlan\n| order by Count desc",
+        "size": 3,
+        "title": "Summary by Defender Plan",
+        "noDataMessage": "No data available",
+        "queryType": 1,
+        "resourceType": "microsoft.resourcegraph/resources",
+        "crossComponentResources": [
+          "{Subscriptions}"
+        ],
+        "visualization": "piechart",
+        "chartSettings": {
+          "seriesLabelSettings": [
+            {
+              "seriesName": "Plan 2 (P2)",
+              "color": "green"
+            },
+            {
+              "seriesName": "Plan 1 (P1)",
+              "color": "blue"
+            },
+            {
+              "seriesName": "Off (Free)",
+              "color": "redBright"
+            },
+            {
+              "seriesName": "Not Configured",
+              "color": "orange"
+            },
+            {
+              "seriesName": "Unknown",
+              "color": "gray"
+            }
+          ]
+        }
+      },
+      "customWidth": "50",
+      "name": "query - summary chart"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "// Summary by resource type\nResources\n| where type =~ 'microsoft.compute/virtualmachines' \n    or type =~ 'microsoft.compute/virtualmachinescalesets' \n    or type =~ 'microsoft.hybridcompute/machines'\n| where resourceGroup in ({ResourceGroup}) or '*' in ({ResourceGroup})\n| extend resourceType = case(\n    type =~ 'microsoft.compute/virtualmachines', 'Virtual Machine',\n    type =~ 'microsoft.compute/virtualmachinescalesets', 'VM Scale Set',\n    type =~ 'microsoft.hybridcompute/machines', 'Arc-enabled Server',\n    type\n)\n| summarize Count = count() by resourceType\n| order by Count desc",
+        "size": 3,
+        "title": "Summary by Resource Type",
+        "noDataMessage": "No data available",
+        "queryType": 1,
+        "resourceType": "microsoft.resourcegraph/resources",
+        "crossComponentResources": [
+          "{Subscriptions}"
+        ],
+        "visualization": "barchart",
+        "chartSettings": {
+          "yAxis": [
+            "Count"
+          ],
+          "group": "resourceType",
+          "createOtherGroup": null,
+          "showLegend": true
+        }
+      },
+      "customWidth": "50",
+      "name": "query - resource type summary"
+    },
+    {
+      "type": 1,
+      "content": {
+        "json": "---\n\n### Legend\n\n- **Not Configured**: No explicit resource-level pricing configuration exists (inherits subscription-level settings)\n- **Off (Free)**: Defender for Servers is explicitly disabled at resource level\n- **Plan 1 (P1)**: Standard tier with Plan 1 features\n- **Plan 2 (P2)**: Standard tier with Plan 2 features (advanced threat protection)\n- **Explicit Resource Config**: \n  - **Yes** = Resource has its own pricing configuration\n  - **No** = Resource inherits from subscription-level configuration\n\n### Notes\n\n- This workbook queries Azure Resource Graph for compute resources and joins with Microsoft Defender for Cloud pricing data\n- Resource-level pricing overrides subscription-level settings\n- Changes may take a few minutes to reflect in Azure Resource Graph\n- Export to Excel is available for detailed analysis"
+      },
+      "name": "text - legend"
+    }
+  ],
+  "fallbackResourceIds": [
+    "Azure Monitor"
+  ],
+  "fromTemplateId": "sentinel-UserWorkbook",
+  "$schema": "https://github.com/Microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json"
+}
