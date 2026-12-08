@@ -1,3 +1,0 @@
-"TimestampUTC","PackageId","CsvName","GraphName","PreviousStatus","Action","Result","HttpStatus","Message"
-"2026-11-20T16:13:27.5066586Z","T_3b9dd4d6-df58-651c-6ccd-e4ad56345121","Assistant-CO 160","Assistant-CO 160","","Block","SUCCESS","2xx","Microsoft Graph acepto la accion Block."
-"2026-11-20T16:13:28.7660676Z","T_f40188de-9edd-1b9d-7aa1-ee199d6b3eba","Assistant-CO 245","Assistant-CO 245","","Block","SUCCESS","2xx","Microsoft Graph acepto la accion Block."

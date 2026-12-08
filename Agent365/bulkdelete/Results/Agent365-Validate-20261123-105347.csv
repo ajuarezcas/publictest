@@ -1,2 +1,0 @@
-"TimestampUTC","PackageId","CsvName","GraphName","PreviousStatus","Action","Result","HttpStatus","Message"
-"2026-11-23T16:53:47.4847303Z","T_6b7ae052-9fc8-3041-8304-76d74959ee53","Assistant-CO 216","Assistant-CO 216","","Validate","VALID","200","Package encontrado y validado."
