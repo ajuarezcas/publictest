@@ -16,19 +16,25 @@ Controles incluidos:
 - Valida todos los paquetes antes de modificar cualquiera.
 - No modifica agentes que no estén en el CSV.
 - Rechaza Title ID vacíos o duplicados.
-- Valida el prefijo T_.
+- Acepta Title ID P_ y T_ exactos en las plataformas elegibles.
 - Consulta cada package antes de mutarlo.
 - Compara el Name del CSV con el package actual.
 - Advierte si Graph omite la identidad Entra; rechaza identidades diferentes.
-- Permite Validate, Block, Unblock y Delete.
+- Permite Validate, Block y Unblock para Copilot Studio y Agent Builder.
+- Delete solo admite Copilot Studio mediante la API de Power Platform.
+- Omite y audita las demas plataformas, incluida Foundry, sin consultas ni cambios.
 - Soporta -WhatIf.
 - DELETE requiere -ConfirmDelete.
 - DELETE requiere que el usuario escriba la palabra DELETE como confirmación.
 - DELETE no requiere bloqueo previo del paquete.
 - Persiste un reporte incremental, incluso con -WhatIf.
+- Validate, Block y Delete exportan inventarios separados por resultado y comando.
+- Limita la frecuencia y procesa bloques configurables sin usar Graph $batch.
+- Permite reanudar solo entradas sin un intento previo de escritura.
 - Verifica el estado despues de Block y Unblock; Delete no tiene verificacion posterior automatica.
 - Reintenta solo lecturas transitorias, nunca escrituras.
-- No elimina la identidad Entra.
+- Delete elimina permanentemente el agente y tambien su identidad Entra asociada
+  (o el registro de aplicacion heredado).
 - No utiliza "Entra agent ID" como identificador del package.
 
 .NOTES
@@ -52,18 +58,28 @@ script pueden estar disponibles mediante Microsoft Graph beta y su
 contrato puede cambiar.
 
 Indique siempre -TenantId con el GUID del tenant esperado.
-Validate y VerifyDeleteOnly solicitan CopilotPackages.Read.All; las escrituras requieren
-CopilotPackages.ReadWrite.All y autenticacion Delegated.
+Validate, Delete y VerifyDeleteOnly solicitan CopilotPackages.Read.All; Block y Unblock
+requieren CopilotPackages.ReadWrite.All y autenticacion Delegated. Delete requiere
+MSAL.PS, -PowerPlatformClientId y autenticacion delegada separada, con
+CopilotStudio.AdminActions.Invoke concedido a la aplicacion Power Platform API.
+El usuario debe ser administrador global, de IA o de Power Platform. El servicio
+comprueba el rol; este script no lo verifica ni concede permisos.
 Con -WhatIf no se modifican agentes, pero se escribe el reporte.
 La carpeta Results se crea junto al script si no existe.
 ReportFolder permite otra ruta; sus carpetas faltantes se crean.
 
-Delete conserva una ruta del script original cuya disponibilidad
-no se confirma en el indice publico actual. No asuma soporte para
-produccion. Delete registra la respuesta, sin comprobar ausencia despues del envio.
+Delete usa la guia admin-api-delete: api-version=1 y HTTP 204. La referencia
+describe api-version=2024-10-01 y HTTP 200; no se presupone que 200 confirme
+el resultado de la version 1. Un 504 puede continuar en segundo plano.
+El export es la fuente de la asociacion Environment Id/Bot Id al Title ID;
+Graph no confirma esa asociacion. Revise independientemente el export antes de
+eliminar. Graph debe corroborar la identidad Entra y el nombre del paquete.
+Referencia: https://learn.microsoft.com/en-us/microsoft-copilot-studio/admin-api-delete
+Ejemplos P_/T_: https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/admin-settings/package/copilotpackagedetail-get
 VerifyDeleteOnly permite verificar explicitamente desde DeleteReportPath sin escrituras:
 exige tres rondas consecutivas con HTTP 404 en v1.0 y beta para corroborar
-ausencia del catalogo, no purga.
+ausencia historica del catalogo Graph, no eliminacion en Power Platform ni purga.
+No acepta reportes nuevos de Power Platform.
 
 Ejecute primero:
   -Action Validate
@@ -75,7 +91,7 @@ Después:
   -Action Block
 
 Para eliminar, simule primero:
-  -Action Delete -ConfirmDelete -WhatIf
+  -Action Delete -ConfirmDelete -PowerPlatformClientId <GUID> -WhatIf
 
 Delete no requiere ejecutar Block previamente.
 #>
@@ -136,11 +152,35 @@ param(
     [Parameter(ParameterSetName = "Execute")]
     [switch]$ConfirmDelete,
 
+    [Parameter(ParameterSetName = "Execute")]
+    [guid]$PowerPlatformClientId,
+
     [switch]$AllowAnyInputCount,
 
     [switch]$SkipNameValidation,
 
     [switch]$StopOnError,
+
+    [Parameter(ParameterSetName = "Execute")]
+    [ValidateScript({
+        if (-not (Test-Path -LiteralPath $_ -PathType Leaf)) {
+            throw "No existe el reporte para reanudar: $_"
+        }
+        return $true
+    })]
+    [string]$ResumeReportPath,
+
+    [ValidateRange(1, 10000)]
+    [int]$BatchSize = 50,
+
+    [ValidateRange(0, 3600)]
+    [int]$BatchPauseSeconds = 5,
+
+    [ValidateRange(0, 60)]
+    [int]$RequestIntervalSeconds = 1,
+
+    [ValidateRange(30, 86400)]
+    [int]$VerificationTimeoutSeconds = 300,
 
     [ValidateNotNullOrEmpty()]
     [string]$ReportFolder = (Join-Path $PSScriptRoot "Results")
@@ -150,9 +190,45 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $graphAuthenticationState = @{ Failure = $null }
 $azureAuthenticationState = @{ LoginAttempted = $false; Failure = $null }
+$throttleState = @{ Failure = $null }
+$serviceFailureState = @{ Failure = $null }
 
 $IdColumn = "Title ID"
 $NameColumn = "Name"
+
+function Wait-RequestInterval {
+    if ($throttleState.Failure -or $serviceFailureState.Failure) {
+        $message = if ($throttleState.Failure) { $throttleState.Failure } else { $serviceFailureState.Failure }
+        $exception = [System.InvalidOperationException]::new($message)
+        $exception.Data["ServiceFailure"] = $true
+        throw $exception
+    }
+    if ($RequestIntervalSeconds -gt 0) {
+        Start-Sleep -Seconds $RequestIntervalSeconds
+    }
+}
+
+function Stop-ForThrottling {
+    param([string]$Service, [double]$RetryAfterSeconds)
+
+    $delay = [math]::Ceiling([math]::Max(0, $RetryAfterSeconds))
+    $message = "$Service devolvio HTTP 429. Se detienen las solicitudes de esta ejecucion."
+    if ($delay -gt 0) {
+        $message += " Espere al menos $delay segundos antes de reanudar."
+    }
+    else {
+        $message += " Espere antes de reanudar; no se recibio Retry-After verificable."
+    }
+    $throttleState.Failure = $message
+    if ($delay -gt 0 -and $delay -le 30) {
+        Write-Warning "$message Pausa antes de finalizar: $delay segundos."
+        Start-Sleep -Seconds $delay
+    }
+    $exception = [System.InvalidOperationException]::new($message)
+    $exception.Data["ThrottleFailure"] = $true
+    $exception.Data["HttpStatus"] = 429
+    throw $exception
+}
 
 function Get-ObjectPropertyValue {
     param(
@@ -199,18 +275,12 @@ function ConvertTo-CanonicalPlatform {
     return $platform
 }
 
-function Test-DeletePlatform {
+function Test-SupportedPlatform {
     param([string]$Platform)
 
     return (ConvertTo-CanonicalPlatform $Platform) -in @(
-        "Copilot Studio", "Microsoft 365 Copilot Agent Builder", "Foundry"
+        "Copilot Studio", "Microsoft 365 Copilot Agent Builder"
     )
-}
-
-function Test-UnblockPlatform {
-    param([string]$Platform)
-
-    return (ConvertTo-CanonicalPlatform $Platform) -ne "Foundry"
 }
 
 function Get-FoundryRbacScope {
@@ -281,9 +351,13 @@ function Invoke-AzureCliJson {
         throw "Falta Azure CLI (az) para validar Foundry Owner. Instale una version que soporte az login --skip-subscription-discovery."
     }
 
+    Wait-RequestInterval
     $output = @(& $command.Source @Arguments --output json --only-show-errors 2>&1)
     if ($LASTEXITCODE -ne 0) {
         $detail = $output -join [Environment]::NewLine
+        if ($detail -match '(?i)\b(429|TooManyRequests)\b') {
+            Stop-ForThrottling -Service "Azure CLI" -RetryAfterSeconds 0
+        }
         $loginRequired = $detail -match "(?i)Please run ['`"]az login|AADSTS(50076|50079|70043|700082)"
         if ($Arguments[0] -ne "login" -and $loginRequired -and -not $azureAuthenticationState.LoginAttempted) {
             Write-Warning "Azure CLI requiere autenticacion: $detail"
@@ -350,11 +424,29 @@ function Get-FoundryRoleAssignments {
         }
 
         try {
+            Wait-RequestInterval
             $page = Invoke-RestMethod -Method GET -Uri $uri.AbsoluteUri -Headers $headers `
                 -TimeoutSec 60 -MaximumRedirection 0 -ErrorAction Stop
         }
         catch {
             $status = Get-HttpStatusCode -ErrorRecord $_
+            if ($status -eq 429) {
+                $armResponse = Get-ObjectPropertyValue -InputObject $_.Exception -PropertyName "Response"
+                $armDelay = 0
+                if ($armResponse -is [System.Net.Http.HttpResponseMessage]) {
+                    $retryAfter = $armResponse.Headers.RetryAfter
+                    if ($null -ne $retryAfter -and $null -ne $retryAfter.Delta) {
+                        $armDelay = $retryAfter.Delta.TotalSeconds
+                    }
+                    elseif ($null -ne $retryAfter -and $null -ne $retryAfter.Date) {
+                        $armDelay = ($retryAfter.Date - [DateTimeOffset]::UtcNow).TotalSeconds
+                    }
+                }
+                Stop-ForThrottling -Service "Azure Resource Manager" -RetryAfterSeconds $armDelay
+            }
+            if ($status -in @(500, 502, 503, 504)) {
+                $serviceFailureState.Failure = "Azure Resource Manager devolvio HTTP $status; se detienen las solicitudes de esta ejecucion."
+            }
             $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
             $failure = [System.InvalidOperationException]::new(
                 "No se pudo consultar RBAC directamente en ARM (HTTP $status). Revise el ambito ARM y Microsoft.Authorization/roleAssignments/read. Detalle: $detail"
@@ -474,34 +566,18 @@ function Show-ValidateOperationMatrix {
         elseif ($authType -ne "Delegated") { "Delegated req" }
         else { "Intentable" }
 
-    $foundryRows = @($Rows | Where-Object { (ConvertTo-CanonicalPlatform $_.Platform) -eq "Foundry" })
-    $verifiedIds = @($Audit.Results | Where-Object {
-        $_.Phase -eq "PRECHECK" -and $_.Result -eq "RBAC_OK"
-    } | Select-Object -ExpandProperty PackageId -Unique)
-    $foundryVerifiedCount = @($foundryRows | Where-Object { $_.PackageId -in $verifiedIds }).Count
-    $foundryOwnerVerified = $foundryRows.Count -gt 0 -and $foundryVerifiedCount -eq $foundryRows.Count
-
     $matrix = foreach ($platform in @(
         @{ Label = "Agent Builder"; Platform = "Microsoft 365 Copilot Agent Builder" }
         @{ Label = "Copilot Studio"; Platform = "Copilot Studio" }
         @{ Label = "Foundry"; Platform = "Foundry" }
     )) {
-        $validateState = $readState
-        $deleteState = if (Test-DeletePlatform $platform.Platform) { $writeState } else { "Omitido" }
-        if ($platform.Platform -eq "Foundry") {
-            if ($hasReadScope) {
-                $validateState = if ($foundryOwnerVerified) { "Lectura + RBAC" } else { "RBAC pendiente" }
-            }
-            if ($deleteState -eq "Intentable" -and -not $foundryOwnerVerified) {
-                $deleteState = "RBAC pendiente"
-            }
-        }
+        $supported = Test-SupportedPlatform $platform.Platform
         [pscustomobject]@{
             Plataforma = $platform.Label
-            Validate = $validateState
-            Block = $writeState
-            Unblock = $(if (Test-UnblockPlatform $platform.Platform) { $writeState } else { "Omitido" })
-            Delete = $deleteState
+            Validate = $(if ($supported) { $readState } else { "Omitido" })
+            Block = $(if ($supported) { $writeState } else { "Omitido" })
+            Unblock = $(if ($supported) { $writeState } else { "Omitido" })
+            Delete = $(if ($platform.Platform -eq "Copilot Studio") { "PP separado" } else { "Omitido" })
         }
     }
 
@@ -509,12 +585,7 @@ function Show-ValidateOperationMatrix {
     Write-Host "Operaciones segun sesion validada y politica del script" -ForegroundColor Cyan
     Write-Host "OAuth Graph: lectura=$hasReadScope; escritura=$hasWriteScope; AuthType=$authType."
     Write-Host "RBAC Microsoft 365: no verificado (Get-MgContext no expone esos roles)."
-    if ($foundryRows.Count -eq 0) {
-        Write-Host "Foundry Owner (Azure): no evaluado; CSV sin Foundry."
-    }
-    else {
-        Write-Host "Foundry Owner (Azure): $foundryVerifiedCount/$($foundryRows.Count) agentes verificados; limitado a los ambitos del CSV."
-    }
+    Write-Host "Foundry: omitido por politica del script; no se consulta Azure ni se valida RBAC."
     $matrix | Format-Table -Wrap -Property @(
         @{ Expression = "Plataforma"; Width = 16 }
         @{ Expression = "Validate"; Width = 14 }
@@ -523,9 +594,8 @@ function Show-ValidateOperationMatrix {
         @{ Expression = "Delete"; Width = 14 }
     ) | Out-String -Width 80 | Write-Host
     Write-Host "Sin RW: falta CopilotPackages.ReadWrite.All. Delegated req: requiere sesion Delegated."
-    Write-Host "RBAC pendiente: Foundry Owner no verificado para todos los agentes Foundry del CSV."
     Write-Host "Intentable: prerrequisitos detectados; no garantiza autorizacion del servicio."
-    Write-Host "Delete sigue siendo experimental; Omitido indica una restriccion del script."
+    Write-Host "Delete requiere autenticacion y permisos separados en Power Platform; el rol no se verifica aqui."
     if ($PreflightFailed) {
         Write-Host "Lote con errores de prevalidacion: no ejecutar cambios." -ForegroundColor Yellow
     }
@@ -539,10 +609,6 @@ function ConvertTo-PackageId {
     )
 
     $cleanValue = $Value.Trim()
-
-    # La representación previa del archivo puede mostrar T\_ por
-    # escape de Markdown. El valor real esperado por Graph es T_.
-    $cleanValue = $cleanValue.Replace("T\_", "T_")
 
     return $cleanValue
 }
@@ -614,6 +680,148 @@ function Get-HttpStatusCode {
     return $null
 }
 
+function Show-ExecutionSummary {
+    param(
+        [Parameter(Mandatory)][string]$ActionName,
+        [Parameter(Mandatory)][object[]]$LastResults
+    )
+
+    $summary = [System.Collections.Generic.List[object]]::new()
+    $summary.Add([pscustomobject]@{ Concepto = "Total de agentes del CSV"; Agentes = $LastResults.Count })
+    $remainingResults = $LastResults
+    if ($ActionName -eq "Validate") {
+        $validated = @($LastResults | Where-Object Result -in @("VALID", "VALID_WITH_WARNINGS"))
+        $summary.Add([pscustomobject]@{ Concepto = "Validados en Graph"; Agentes = $validated.Count })
+        $summary.Add([pscustomobject]@{
+            Concepto = "Disponibles para intentar Block (no bloqueados)"
+            Agentes = @($validated | Where-Object PreviousStatus -eq "Unblocked").Count
+        })
+        $summary.Add([pscustomobject]@{
+            Concepto = "Ya bloqueados (validados)"
+            Agentes = @($validated | Where-Object PreviousStatus -eq "Blocked").Count
+        })
+        $summary.Add([pscustomobject]@{
+            Concepto = "De los validados, con advertencias"
+            Agentes = @($validated | Where-Object Result -eq "VALID_WITH_WARNINGS").Count
+        })
+        $remainingResults = @($LastResults | Where-Object Result -notin @("VALID", "VALID_WITH_WARNINGS"))
+    }
+
+    $labels = @{
+        CONFIRMED = "Bloqueos confirmados"
+        NO_CHANGE = "Ya bloqueados (sin cambios)"
+        WHATIF = "Simulados (sin cambios)"
+        DECLINED = "No autorizados por el operador"
+        ERROR = "Con errores"
+        UNCONFIRMED = "Estado sin confirmar"
+        REQUEST_UNCERTAIN = "Solicitud con desenlace incierto"
+        ACCEPTED = "Solicitud aceptada, sin confirmar"
+        INTENT = "Intento sin resultado final"
+        IDENTITY_WARNING = "Advertencia sin resultado final"
+        SKIPPED_PLATFORM = "Omitidos por plataforma"
+        PREVIOUSLY_ATTEMPTED = "Omitidos por intento previo"
+        PLANNED = "No procesados"
+        PRECHECK_OK = "No procesados"
+        NOT_PROCESSED = "No procesados"
+    }
+    foreach ($group in @($remainingResults | Group-Object {
+        if ($labels.ContainsKey($_.Result)) { $labels[$_.Result] } else { $_.Result }
+    } | Sort-Object Name)) {
+        $summary.Add([pscustomobject]@{ Concepto = $group.Name; Agentes = $group.Count })
+    }
+
+    Write-Host ""
+    Write-Host "Tabla resumen de $ActionName" -ForegroundColor Cyan
+    if ($ActionName -eq "Validate") {
+        Write-Host "Disponible significa validado y no bloqueado; no garantiza autorizacion de Block."
+        Write-Host "Si hubo errores de prevalidacion, el lote no puede ejecutar cambios."
+    }
+    $summary | Format-Table -Wrap -Property @(
+        @{ Expression = "Concepto"; Width = 54 }
+        @{ Expression = "Agentes"; Width = 10; Alignment = "Right" }
+    ) | Out-String -Width 80 | Write-Host
+}
+
+function Export-ActionInventories {
+    param(
+        [Parameter(Mandatory)][object[]]$Inventory,
+        [Parameter(Mandatory)][object[]]$NormalizedRows,
+        [Parameter(Mandatory)][object]$Audit
+    )
+
+    $prefix = if ($Action -eq "Validate") { "Validation" } else { "Action" }
+    $classification = if ($Action -eq "Validate") {
+        @{ Results = @("VALID", "VALID_WITH_WARNINGS"); Passed = "Validados"; Other = "NoValidados" }
+    }
+    elseif ($WhatIfPreference) {
+        @{ Results = @("WHATIF"); Passed = "Simulados"; Other = "NoSimulados" }
+    }
+    elseif ($Action -eq "Block") {
+        @{ Results = @("CONFIRMED", "NO_CHANGE"); Passed = "Confirmados"; Other = "NoConfirmados" }
+    }
+    else {
+        @{ Results = @("ACCEPTED"); Passed = "Aceptados"; Other = "NoAceptados" }
+    }
+    $latest = @{}
+    $lastError = ""
+    foreach ($event in $Audit.Results) {
+        $latest[$event.PackageId] = $event
+        if ($event.Result -eq "ERROR") {
+            $lastError = $event.Message
+        }
+    }
+    $passedRows = [System.Collections.Generic.List[object]]::new()
+    $otherRows = [System.Collections.Generic.List[object]]::new()
+    for ($index = 0; $index -lt $Inventory.Count; $index++) {
+        $event = $latest[$NormalizedRows[$index].PackageId]
+        $passed = $null -ne $event -and $event.Result -in $classification.Results
+        $result = if ($null -eq $event -or $event.Result -in @("PLANNED", "PRECHECK_OK")) { "NOT_PROCESSED" } else { $event.Result }
+        $reason = if ($result -eq "NOT_PROCESSED") {
+            "No se completo $Action para este agente: la ejecucion se detuvo antes. Revise el reporte incremental. $lastError".Trim()
+        }
+        else {
+            $event.Message
+        }
+        $row = $Inventory[$index].PSObject.Copy()
+        $row | Add-Member -NotePropertyName "${prefix}Result" -NotePropertyValue $result -Force
+        $row | Add-Member -NotePropertyName "${prefix}Reason" -NotePropertyValue $reason -Force
+        $row | Add-Member -NotePropertyName "${prefix}RunId" -NotePropertyValue $Audit.RunId -Force
+        if ($Action -ne "Validate") {
+            $row | Add-Member -NotePropertyName ActionCommand -NotePropertyValue $Action -Force
+        }
+        if ($passed) {
+            $passedRows.Add($row)
+        }
+        else {
+            $otherRows.Add($row)
+        }
+    }
+
+    $basePath = Join-Path (Split-Path -Parent $Audit.ReportPath) ([System.IO.Path]::GetFileNameWithoutExtension($Audit.ReportPath))
+    foreach ($output in @(
+        @{ Label = $classification.Passed; Rows = $passedRows }
+        @{ Label = $classification.Other; Rows = $otherRows }
+    )) {
+        $path = "$basePath-$($output.Label).csv"
+        try {
+            $csv = if ($output.Rows.Count -gt 0) {
+                $output.Rows.ToArray() | ConvertTo-Csv -NoTypeInformation
+            }
+            else {
+                $row | ConvertTo-Csv -NoTypeInformation | Select-Object -First 1
+            }
+            $csv | Set-Content -LiteralPath $path -Encoding utf8 -WhatIf:$false -Confirm:$false
+        }
+        catch {
+            throw [System.IO.IOException]::new(
+                "No se pudo guardar el inventario '$path'. El reporte incremental se conserva en '$($Audit.ReportPath)'. Detalle: $($_.Exception.Message)",
+                $_.Exception
+            )
+        }
+        Write-Host "Inventario $($output.Label): $($output.Rows.Count) agentes. Archivo: $path"
+    }
+}
+
 function Add-ActionResult {
     param(
         [Parameter(Mandatory)]
@@ -661,6 +869,11 @@ function Add-ActionResult {
         TimestampUTC   = (Get-Date).ToUniversalTime().ToString("o")
         RunId          = $Audit.RunId
         TenantId       = $Audit.TenantId
+        Account        = $Audit.Account
+        InputHash      = $Audit.InputHash
+        ResumeReport   = $Audit.ResumeReport
+        ReadApiVersion = $ReadApiVersion
+        WriteApiVersion = $WriteApiVersion
         PackageId      = $PackageId
         CsvName        = $CsvName
         GraphName      = $GraphName
@@ -676,12 +889,17 @@ function Add-ActionResult {
     }
 
     if ($ActionName -eq "Delete") {
+        if (-not $VerifyDeleteOnly -and -not $ApiVersion) { $ApiVersion = "1" }
         $entry | Add-Member -NotePropertyName ApiVersion -NotePropertyValue $ApiVersion
         $entry | Add-Member -NotePropertyName VerificationAttempt -NotePropertyValue $VerificationAttempt
         $entry | Add-Member -NotePropertyName VerificationRound -NotePropertyValue $VerificationRound
         $entry | Add-Member -NotePropertyName Consecutive404 -NotePropertyValue $Consecutive404
         $entry | Add-Member -NotePropertyName SourceReport -NotePropertyValue $DeleteReportPath
         $entry | Add-Member -NotePropertyName CsvPlatform -NotePropertyValue $Audit.Platforms[$PackageId]
+        $entry | Add-Member -NotePropertyName DeleteBackend -NotePropertyValue $(if ($VerifyDeleteOnly) { "GraphHistoricalVerification" } else { "PowerPlatform" })
+        $entry | Add-Member -NotePropertyName EnvironmentId -NotePropertyValue $Audit.Environments[$PackageId]
+        $entry | Add-Member -NotePropertyName BotId -NotePropertyValue $Audit.Bots[$PackageId]
+        $entry | Add-Member -NotePropertyName EntraAgentId -NotePropertyValue $Audit.Identities[$PackageId]
     }
 
     try {
@@ -718,7 +936,7 @@ function Confirm-DeleteIntent {
 
     Write-Host ""
     Write-Warning (
-        "DELETE retirara $AgentCount registros de Agent Registry."
+        "DELETE eliminara permanentemente $AgentCount agentes de Copilot Studio y sus identidades Entra asociadas (o registros de aplicacion heredados). La asociacion del CSV no se verifica contra Power Platform."
     )
     Write-Host (
         "Escriba exactamente: $requiredWord"
@@ -733,7 +951,7 @@ function Confirm-DeleteIntent {
 
 function Assert-GraphPrerequisites {
     $moduleName = "Microsoft.Graph.Authentication"
-    $readOnly = $Action -eq "Validate" -or $VerifyDeleteOnly
+    $readOnly = $Action -in @("Validate", "Delete") -or $VerifyDeleteOnly
     $requiredScope = if ($readOnly) {
         "CopilotPackages.Read.All"
     }
@@ -861,10 +1079,119 @@ function Assert-GraphPrerequisites {
     return $graphContext
 }
 
+function Get-PowerPlatformDelegatedToken {
+    param([Parameter(Mandatory)][object]$GraphContext)
+
+    if ((Get-ObjectPropertyValue -InputObject $GraphContext -PropertyName "AuthType") -ne "Delegated") {
+        throw "Delete requiere que Graph y Power Platform utilicen la misma cuenta delegada."
+    }
+    if ($PowerPlatformClientId -eq [guid]::Empty) {
+        throw "Delete requiere -PowerPlatformClientId de una aplicacion existente."
+    }
+    if (-not (Get-Module -ListAvailable -Name "MSAL.PS")) {
+        throw "Delete requiere el modulo MSAL.PS instalado y CopilotStudio.AdminActions.Invoke delegado concedido a la aplicacion."
+    }
+    Import-Module MSAL.PS -ErrorAction Stop
+    Write-Host "Power Platform requiere CopilotStudio.AdminActions.Invoke delegado y un administrador global, de IA o de Power Platform. El servicio verifica el rol."
+    try {
+        $auth = Get-MsalToken -ClientId $PowerPlatformClientId.ToString() -TenantId $TenantId.ToString() `
+            -Scopes "https://api.powerplatform.com/CopilotStudio.AdminActions.Invoke" -Interactive -ErrorAction Stop
+    }
+    catch {
+        throw "No se pudo obtener autenticacion delegada Power Platform. Revise inicio de sesion, consentimiento y configuracion de la aplicacion."
+    }
+    $account = Get-ObjectPropertyValue -InputObject $auth -PropertyName "Account"
+    $username = if ($null -ne $account) { ConvertTo-CleanString (Get-ObjectPropertyValue -InputObject $account -PropertyName "Username") } else { "" }
+    $graphAccount = ConvertTo-CleanString (Get-ObjectPropertyValue -InputObject $GraphContext -PropertyName "Account")
+    $tokenTenant = ConvertTo-CleanString (Get-ObjectPropertyValue -InputObject $auth -PropertyName "TenantId")
+    $scopes = @(Get-ObjectPropertyValue -InputObject $auth -PropertyName "Scopes")
+    $token = ConvertTo-CleanString (Get-ObjectPropertyValue -InputObject $auth -PropertyName "AccessToken")
+    $expires = Get-ObjectPropertyValue -InputObject $auth -PropertyName "ExpiresOn"
+    if (-not $token -or $tokenTenant -ne $TenantId.ToString() -or -not $username -or
+        -not $graphAccount -or $username -ine $graphAccount -or
+        ("CopilotStudio.AdminActions.Invoke" -notin $scopes -and
+         "https://api.powerplatform.com/CopilotStudio.AdminActions.Invoke" -notin $scopes) -or
+        $null -eq $expires -or [datetimeoffset]$expires -le [datetimeoffset]::UtcNow.AddMinutes(1)) {
+        throw "La autenticacion Power Platform no corresponde al tenant, cuenta Graph, permiso delegado o vigencia requeridos."
+    }
+    return $auth
+}
+
+function New-PowerPlatformHttpClient {
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [System.Net.Http.HttpClient]::new($handler, $true)
+    $client.Timeout = [timespan]::FromSeconds(60)
+    return $client
+}
+
+function Invoke-PowerPlatformDelete {
+    param([Parameter(Mandatory)][object]$Row, [Parameter(Mandatory)][object]$Authentication)
+
+    if ([datetimeoffset]$Authentication.ExpiresOn -le [datetimeoffset]::UtcNow.AddMinutes(1)) {
+        throw "La autenticacion Power Platform expiro; no se envio DELETE."
+    }
+    $environment = [uri]::EscapeDataString($Row.EnvironmentId)
+    $bot = [uri]::EscapeDataString($Row.BotId)
+    # La guia documenta version 1/204; la referencia 2024-10-01/200. No intercambiar contratos.
+    $uri = "https://api.powerplatform.com/copilotstudio/environments/$environment/bots/$bot/api/botAdminOperations?api-version=1"
+    $clientRequestId = [guid]::NewGuid().ToString()
+    $client = New-PowerPlatformHttpClient
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Delete, $uri)
+    $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $Authentication.AccessToken)
+    $request.Headers.Add("client-request-id", $clientRequestId)
+    $response = $null
+    try {
+        Wait-RequestInterval
+        $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        $status = [int]$response.StatusCode
+        $values = $null
+        $requestId = if ($response.Headers.TryGetValues("request-id", [ref]$values)) { @($values)[0] } else { "" }
+        if ($status -eq 204) {
+            return [pscustomobject]@{ HttpStatus = $status; RequestId = $requestId; ClientRequestId = $clientRequestId }
+        }
+        $message = "Power Platform devolvio HTTP $status. No se repite DELETE."
+        if ($status -eq 429) {
+            $retryAfter = $response.Headers.RetryAfter
+            $delay = 0
+            if ($null -ne $retryAfter) {
+                if ($null -ne $retryAfter.Delta) {
+                    $delay = [math]::Ceiling($retryAfter.Delta.TotalSeconds)
+                }
+                elseif ($null -ne $retryAfter.Date) {
+                    $delay = [math]::Ceiling(($retryAfter.Date - [datetimeoffset]::UtcNow).TotalSeconds)
+                }
+            }
+            $message += if ($delay -gt 0) {
+                " Se detienen las solicitudes; espere al menos $delay segundos antes de reanudar."
+            } else {
+                " Se detienen las solicitudes; espere antes de reanudar. No se recibio Retry-After verificable."
+            }
+            $throttleState.Failure = $message
+        }
+        $exception = [System.InvalidOperationException]::new($message)
+        $exception.Data["HttpStatus"] = $status
+        $exception.Data["RequestId"] = $requestId
+        $exception.Data["ClientRequestId"] = $clientRequestId
+        throw $exception
+    }
+    catch {
+        if ($_.Exception.Data.Contains("HttpStatus")) { throw }
+        $exception = [System.InvalidOperationException]::new("No se obtuvo una respuesta verificable de Power Platform; el resultado puede ser incierto.")
+        $exception.Data["ClientRequestId"] = $clientRequestId
+        throw $exception
+    }
+    finally {
+        if ($null -ne $response) { $response.Dispose() }
+        $request.Dispose()
+        $client.Dispose()
+    }
+}
+
 function Invoke-PackageRequest {
     param(
         [Parameter(Mandatory)]
-        [ValidateSet("GET", "POST", "DELETE")]
+        [ValidateSet("GET", "POST")]
         [string]$Method,
 
         [Parameter(Mandatory)]
@@ -926,6 +1253,7 @@ function Invoke-PackageRequest {
         $response = $null
 
         try {
+            Wait-RequestInterval
             $response = Invoke-MgGraphRequest `
                 -Method $Method `
                 -Uri $sdkUri `
@@ -984,6 +1312,13 @@ function Invoke-PackageRequest {
                 Start-Sleep -Seconds ([math]::Ceiling($delay))
                 $attempt++
                 continue
+            }
+
+            if ($httpStatus -eq 429) {
+                Stop-ForThrottling -Service "Microsoft Graph" -RetryAfterSeconds $delay
+            }
+            if ($Method -eq "GET" -and $httpStatus -in @(500, 502, 503, 504)) {
+                $serviceFailureState.Failure = "Microsoft Graph devolvio HTTP $httpStatus despues de los reintentos; se detienen las solicitudes de esta ejecucion."
             }
 
             throw "Graph devolvio HTTP $httpStatus ($($response.ReasonPhrase)). RequestId: $requestId"
@@ -1104,6 +1439,9 @@ function Assert-PackageIdentity {
         $graphEntraId = ConvertTo-CleanString (Get-ObjectPropertyValue -InputObject $Agent -PropertyName "agentIdentityId")
 
         if ([string]::IsNullOrWhiteSpace($graphEntraId)) {
+            if ($Action -eq "Delete" -and -not $VerifyDeleteOnly) {
+                throw "Delete exige corroborar agentIdentityId del CSV en Graph; Graph no devolvio la identidad."
+            }
             $identityWarning = (
                 "Graph no devolvio agentIdentityId para '$($Row.PackageId)'. " +
                 "No se pudo corroborar la identidad Entra del CSV. " +
@@ -1227,20 +1565,21 @@ function Wait-PackageDeletion {
     }
 
     $startedAt = Get-Date
-    $deadline = $startedAt.AddSeconds(300)
+    $effectiveTimeout = $VerificationTimeoutSeconds + (6 * $Items.Count * $RequestIntervalSeconds)
+    $deadline = $startedAt.AddSeconds($effectiveTimeout)
     $confirmedCount = 0
     $failedCount = 0
     $attempts = 0
     $round = 0
     $updateProgress = {
         $elapsed = [math]::Max(0, [int]((Get-Date) - $startedAt).TotalSeconds)
-        $status = "Tiempo: ${elapsed}/300 s | Ronda: $round | Intentos GET: $attempts | Confirmados: $confirmedCount/$($Items.Count) agentes | Pendientes: $($pending.Count) | Sin confirmar: $failedCount"
+        $status = "Tiempo: $elapsed/$effectiveTimeout s | Ronda: $round | Intentos GET: $attempts | Confirmados: $confirmedCount/$($Items.Count) agentes | Pendientes: $($pending.Count) | Sin confirmar: $failedCount"
         Write-Progress -Id 365 -Activity "Verificando eliminacion de $($Items.Count) agentes" `
-            -Status $status -PercentComplete ([math]::Min(100, $elapsed / 3)) `
-            -SecondsRemaining ([math]::Max(0, 300 - $elapsed))
+            -Status $status -PercentComplete ([math]::Min(100, 100 * $elapsed / $effectiveTimeout)) `
+            -SecondsRemaining ([math]::Max(0, $effectiveTimeout - $elapsed))
     }
 
-    Write-Host "Verificacion conjunta de $($Items.Count) agentes durante un maximo de 5 minutos, sin repetir DELETE. Se requieren 3 rondas consecutivas con HTTP 404 en v1.0 y beta."
+    Write-Host "Verificacion conjunta de $($Items.Count) agentes durante un maximo de $effectiveTimeout segundos, sin repetir DELETE. Se requieren 3 rondas consecutivas con HTTP 404 en v1.0 y beta."
     try {
         & $updateProgress
         while ($pending.Count -gt 0 -and (Get-Date) -lt $deadline) {
@@ -1346,6 +1685,10 @@ function Wait-PackageDeletion {
                     }
                     $null = $pending.Remove($entry)
                 }
+                if ($throttleState.Failure -or $serviceFailureState.Failure) {
+                    if ($throttleState.Failure) { throw $throttleState.Failure }
+                    throw $serviceFailureState.Failure
+                }
                 & $updateProgress
             }
 
@@ -1358,7 +1701,7 @@ function Wait-PackageDeletion {
         foreach ($entry in $pending) {
             $item = $entry.Item
             $diagnostics = $entry.Diagnostics
-            $message = "Eliminacion sin confirmar al alcanzar el limite de 5 minutos. Intentos: $($entry.Attempts); rondas consecutivas con ausencia en ambas versiones: $($entry.Consecutive404)/3; discrepancia actual: $($entry.Discrepancy). Consulte el estado posteriormente sin repetir DELETE."
+            $message = "Eliminacion sin confirmar al alcanzar el limite de $effectiveTimeout segundos. Intentos: $($entry.Attempts); rondas consecutivas con ausencia en ambas versiones: $($entry.Consecutive404)/3; discrepancia actual: $($entry.Discrepancy). Consulte el estado posteriormente sin repetir DELETE."
             Add-ActionResult -Audit $Audit -PackageId $item.Row.PackageId -CsvName $item.Row.Name `
                 -GraphName $item.GraphName -PreviousStatus $item.GraphStatus -ActionName "Delete" `
                 -Phase "VERIFY" -Result "UNCONFIRMED" -CurrentStatus $entry.CurrentStatus `
@@ -1375,6 +1718,9 @@ function Wait-PackageDeletion {
     }
 }
 
+$inputHash = ""
+$resumeExcluded = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
 if ($VerifyDeleteOnly -and ($Action -ne "Delete" -or $WhatIfPreference)) {
     throw "VerifyDeleteOnly requiere -Action Delete y no admite -WhatIf; siempre es de solo lectura."
 }
@@ -1385,6 +1731,12 @@ if ($VerifyDeleteOnly) {
     if ($sourceEvents.Count -eq 0) {
         throw "El reporte anterior no contiene registros."
     }
+    if (@($sourceEvents | Where-Object {
+        (ConvertTo-CleanString (Get-ObjectPropertyValue -InputObject $_ -PropertyName "DeleteBackend")) -eq "PowerPlatform"
+    }).Count -gt 0) {
+        throw "VerifyDeleteOnly solo verifica ausencia historica en Graph; no verifica eliminaciones Power Platform."
+    }
+    Write-Warning "VerifyDeleteOnly comprueba solo ausencia historica del catalogo Graph, no eliminacion en Power Platform ni identidad Entra."
     foreach ($column in @("RunId", "TenantId", "PackageId", "CsvName", "Action", "Phase", "Result")) {
         if ($column -notin $sourceEvents[0].PSObject.Properties.Name) {
             throw "El reporte anterior no contiene la columna requerida: '$column'."
@@ -1398,7 +1750,7 @@ if ($VerifyDeleteOnly) {
         $sourceTenant = [guid]::Empty
         if (
             -not [guid]::TryParse($event.TenantId, [ref]$sourceTenant) -or $sourceTenant -ne $TenantId -or
-            $event.Action -ne "Delete" -or $event.PackageId -notmatch "^T_[A-Za-z0-9-]+$"
+            $event.Action -ne "Delete" -or [string]::IsNullOrWhiteSpace($event.PackageId)
         ) {
             throw "El reporte anterior debe corresponder al tenant esperado, a Delete y a PackageId validos."
         }
@@ -1410,6 +1762,9 @@ if ($VerifyDeleteOnly) {
             })
             if ($evidence.Count -eq 0) {
                 continue
+            }
+            if ($group.Name -notmatch "^[PT]_[A-Za-z0-9-]+$") {
+                throw "El reporte anterior debe corresponder al tenant esperado, a Delete y a PackageId validos."
             }
             $names = @($group.Group.CsvName | Select-Object -Unique)
             if ($names.Count -ne 1 -or [string]::IsNullOrWhiteSpace($names[0])) {
@@ -1447,10 +1802,14 @@ else {
 $resolvedCsvPath = (
     Resolve-Path -LiteralPath $CsvPath
 ).Path
+$inputHash = (Get-FileHash -LiteralPath $resolvedCsvPath -Algorithm SHA256).Hash
 
 $rows = @(
     Import-Csv -LiteralPath $resolvedCsvPath
 )
+if ((Get-FileHash -LiteralPath $resolvedCsvPath -Algorithm SHA256).Hash -ne $inputHash) {
+    throw "El CSV cambio durante la lectura; vuelva a iniciar con un archivo estable."
+}
 
 if ($rows.Count -eq 0) {
     throw "El archivo CSV no contiene registros."
@@ -1518,6 +1877,8 @@ $normalizedRows = foreach ($row in $rows) {
                 -InputObject $row `
                 -PropertyName "Entra agent ID"
         )
+        EnvironmentId = ConvertTo-CleanString (Get-ObjectPropertyValue -InputObject $row -PropertyName "Environment Id")
+        BotId = ConvertTo-CleanString (Get-ObjectPropertyValue -InputObject $row -PropertyName "Bot Id")
         FoundryResourceId = ConvertTo-CleanString (
             Get-ObjectPropertyValue -InputObject $row -PropertyName "Foundry resource Id"
         )
@@ -1540,7 +1901,7 @@ if ($missingIds.Count -gt 0) {
 $invalidIds = @(
     $normalizedRows |
         Where-Object {
-            $_.PackageId -notmatch "^T_[A-Za-z0-9-]+$"
+            (Test-SupportedPlatform $_.Platform) -and $_.PackageId -notmatch "^[PT]_[A-Za-z0-9-]+$"
         }
 )
 
@@ -1568,41 +1929,66 @@ if ($duplicates.Count -gt 0) {
     )
 }
 
-$missingPlatforms = @(
-    $normalizedRows |
-        Where-Object {
-            [string]::IsNullOrWhiteSpace($_.Platform)
-        }
-)
-
-if ($missingPlatforms.Count -gt 0) {
-    throw (
-        "El CSV contiene agentes con Platform vacia. Revise el export antes de continuar."
-    )
-}
-
 $emptyNames = @($normalizedRows | Where-Object { [string]::IsNullOrWhiteSpace($_.Name) })
 
 if ($emptyNames.Count -gt 0) {
     throw "El CSV contiene nombres vacios. Revise el export antes de continuar."
 }
+
+if ($ResumeReportPath) {
+    if ($Action -eq "Validate") {
+        throw "ResumeReportPath solo admite Block, Unblock o Delete."
+    }
+    $ResumeReportPath = (Resolve-Path -LiteralPath $ResumeReportPath).Path
+    $resumeEvents = @(Import-Csv -LiteralPath $ResumeReportPath)
+    if ($resumeEvents.Count -eq 0) {
+        throw "El reporte para reanudar esta vacio."
+    }
+    foreach ($column in @("RunId", "TenantId", "InputHash", "PackageId", "Action", "Phase", "Result")) {
+        if ($column -notin $resumeEvents[0].PSObject.Properties.Name) {
+            throw "El reporte para reanudar no contiene '$column'; no se puede comprobar su procedencia."
+        }
+    }
+    $runIds = @($resumeEvents.RunId | Select-Object -Unique)
+    if ($runIds.Count -ne 1 -or [string]::IsNullOrWhiteSpace($runIds[0])) {
+        throw "El reporte para reanudar debe contener un unico RunId."
+    }
+    $inputIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($row in $normalizedRows) { $null = $inputIds.Add($row.PackageId) }
+    $plannedIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($event in $resumeEvents) {
+        $eventTenant = [guid]::Empty
+        if (
+            -not [guid]::TryParse($event.TenantId, [ref]$eventTenant) -or $eventTenant -ne $TenantId -or
+            $event.Action -ne $Action -or $event.InputHash -ne $inputHash -or
+            -not $inputIds.Contains($event.PackageId) -or -not $event.Phase -or -not $event.Result
+        ) {
+            throw "El reporte para reanudar no coincide con el CSV intacto, tenant o accion, o contiene eventos incompletos."
+        }
+        if ($event.Phase -eq "PLAN" -and $event.Result -eq "PLANNED") {
+            if (-not $plannedIds.Add($event.PackageId)) {
+                throw "El reporte para reanudar contiene planes duplicados."
+            }
+        }
+        if ($event.Result -in @("INTENT", "PREVIOUSLY_ATTEMPTED")) {
+            $null = $resumeExcluded.Add($event.PackageId)
+        }
+    }
+    if ($plannedIds.Count -ne $inputIds.Count) {
+        throw "El reporte para reanudar no contiene el plan completo del CSV."
+    }
+}
 }
 
-if ($Action -ne "Validate" -and -not $VerifyDeleteOnly -and $WriteApiVersion -ne "beta") {
+if ($Action -in @("Block", "Unblock") -and -not $VerifyDeleteOnly -and $WriteApiVersion -ne "beta") {
     throw "Las acciones de escritura de este script requieren -WriteApiVersion beta."
 }
 
 if ($Action -eq "Delete" -and -not $VerifyDeleteOnly -and -not $ConfirmDelete) {
     throw "DELETE requiere -ConfirmDelete, incluso con -WhatIf."
 }
-
-$requiresFoundryRbac = -not $VerifyDeleteOnly -and $Action -in @("Validate", "Delete")
-if ($requiresFoundryRbac) {
-    foreach ($row in $normalizedRows) {
-        if ((ConvertTo-CanonicalPlatform $row.Platform) -eq "Foundry") {
-            $null = Get-FoundryRbacScope -Row $row
-        }
-    }
+if ($Action -eq "Delete" -and -not $VerifyDeleteOnly -and $SkipNameValidation) {
+    throw "Delete requiere comparar exactamente el nombre; no admite -SkipNameValidation."
 }
 
 Write-Host ""
@@ -1621,30 +2007,57 @@ Write-Host "Input validado localmente: leidos $agentCount agentes del $inputSour
 
 $precheckRows = @($normalizedRows)
 if (-not $VerifyDeleteOnly) {
-    $agentsOutsideDeleteScope = @($normalizedRows | Where-Object {
-        -not (Test-DeletePlatform $_.Platform)
+    $agentsOutsideScope = @($normalizedRows | Where-Object {
+        if ($Action -eq "Delete") { (ConvertTo-CanonicalPlatform $_.Platform) -ne "Copilot Studio" }
+        else { -not (Test-SupportedPlatform $_.Platform) }
     })
-    if ($agentsOutsideDeleteScope.Count -gt 0) {
-        $platformsOutsideDeleteScope = ($agentsOutsideDeleteScope.Platform | Sort-Object -Unique) -join ", "
+    if ($agentsOutsideScope.Count -gt 0) {
+        $platformsOutsideScope = ($agentsOutsideScope.Platform | Sort-Object -Unique) -join ", "
         Write-Warning (
-            "Eliminacion fuera del alcance de soporte del script: $($agentsOutsideDeleteScope.Count) de $agentCount agentes del CSV ($platformsOutsideDeleteScope). " +
-            "Solo se contemplan Copilot Studio, Agent Builder y Foundry para eliminacion. " +
-            "No se garantiza que los agentes de otras plataformas puedan eliminarse con esta API; no es una restriccion de Graph confirmada. " +
-            "Validate y Block no se bloquean por esta advertencia. Delete omite estas plataformas, incluso con -WhatIf. Unblock omite Foundry."
+            "Plataformas fuera del alcance del script: $($agentsOutsideScope.Count) de $agentCount agentes del CSV ($platformsOutsideScope). " +
+            "Delete solo procesa Copilot Studio; Validate, Block y Unblock tambien admiten Agent Builder. " +
+            "Se omiten las demas plataformas sin consultar Graph ni Azure. Esta es una politica del script, no una restriccion de Graph."
         )
     }
+    $duplicateTargets = @{}
     if ($Action -eq "Delete") {
-        $precheckRows = @($normalizedRows | Where-Object { Test-DeletePlatform $_.Platform })
-        Write-Host "Delete: $($precheckRows.Count) agentes elegibles; $($agentsOutsideDeleteScope.Count) agentes omitidos por plataforma."
-    }
-    elseif ($Action -eq "Unblock") {
-        $precheckRows = @($normalizedRows | Where-Object { Test-UnblockPlatform $_.Platform })
-        $unblockSkippedCount = $agentCount - $precheckRows.Count
-        if ($unblockSkippedCount -gt 0) {
-            Write-Warning "Unblock omite $unblockSkippedCount agentes Foundry: se observaron desbloqueos transitorios que volvieron a Blocked. Gestione estos agentes desde el portal y compruebe que el estado se mantenga. No se enviaran solicitudes para ellos."
-            Write-Host "Unblock: $($precheckRows.Count) agentes elegibles; $unblockSkippedCount agentes omitidos por plataforma."
+        foreach ($group in @($normalizedRows | Where-Object { $_.EnvironmentId -and $_.BotId } | Group-Object { "$($_.EnvironmentId)|$($_.BotId)" } | Where-Object Count -gt 1)) {
+            foreach ($duplicateRow in $group.Group) { $duplicateTargets[$duplicateRow.PackageId] = $true }
+        }
+        foreach ($group in @($normalizedRows | Where-Object { $_.EntraAgentId } | Group-Object EntraAgentId | Where-Object Count -gt 1)) {
+            foreach ($duplicateRow in $group.Group) { $duplicateTargets[$duplicateRow.PackageId] = $true }
         }
     }
+    $skipReasons = @{}
+    foreach ($row in $normalizedRows) {
+        if ($Action -eq "Delete" -and (ConvertTo-CanonicalPlatform $row.Platform) -eq "Copilot Studio") {
+            $botGuid = [guid]::Empty
+            $entraGuid = [guid]::Empty
+            $reason = if (-not $row.EnvironmentId -or -not $row.BotId -or -not $row.EntraAgentId) {
+                "Faltan Environment Id, Bot Id o Entra agent ID; no se puede eliminar de forma segura."
+            } elseif ($row.EnvironmentId -notmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,127}$' -or
+                $row.BotId -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' -or
+                $row.EntraAgentId -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' -or
+                -not [guid]::TryParse($row.BotId, [ref]$botGuid) -or $botGuid -eq [guid]::Empty -or
+                -not [guid]::TryParse($row.EntraAgentId, [ref]$entraGuid) -or $entraGuid -eq [guid]::Empty) {
+                "Environment Id, Bot Id o Entra agent ID tienen formato invalido."
+            } elseif ($duplicateTargets.ContainsKey($row.PackageId)) {
+                "Environment Id/Bot Id o Entra agent ID aparecen en varias filas; destino ambiguo."
+            } else { "" }
+            if ($reason) { $skipReasons[$row.PackageId] = $reason }
+        }
+    }
+    $precheckRows = @($normalizedRows | Where-Object {
+        if ($Action -eq "Delete") {
+            (ConvertTo-CanonicalPlatform $_.Platform) -eq "Copilot Studio" -and -not $skipReasons.ContainsKey($_.PackageId)
+        } else { Test-SupportedPlatform $_.Platform }
+    })
+    Write-Host "${Action}: $($precheckRows.Count) agentes elegibles; $($agentsOutsideScope.Count) agentes omitidos por plataforma."
+}
+
+$precheckRows = @($precheckRows | Where-Object { -not $resumeExcluded.Contains($_.PackageId) })
+if ($ResumeReportPath) {
+    Write-Host "Reanudacion: $($resumeExcluded.Count) agentes con intentos previos excluidos; $($precheckRows.Count) pendientes elegibles. Los intentos previos requieren revision manual."
 }
 
 $normalizedRows |
@@ -1654,13 +2067,21 @@ $normalizedRows |
     ) | Out-String -Width 80 | Write-Host
 
 $context = Assert-GraphPrerequisites
+$powerPlatformAuthentication = $null
+if ($Action -eq "Delete" -and -not $VerifyDeleteOnly -and $precheckRows.Count -gt 0) {
+    $powerPlatformAuthentication = Get-PowerPlatformDelegatedToken -GraphContext $context
+}
 
 Write-Host ""
 Write-Host "Cuenta: $($context.Account)"
 Write-Host "Tenant: $($context.TenantId)"
 Write-Host "Accion: $Action; agentes involucrados: $agentCount; modo: $operationMode"
 Write-Host "Read API: $ReadApiVersion"
-Write-Host "Write API: $WriteApiVersion"
+if ($Action -eq "Delete" -and -not $VerifyDeleteOnly) {
+    Write-Host "Delete API: Power Platform api-version=1 (204); Graph se usa solo para lectura."
+} else {
+    Write-Host "Write API Graph: $WriteApiVersion"
+}
 Write-Host ""
 
 $reportProvider = $null
@@ -1694,13 +2115,24 @@ $reportStream.Dispose()
 $audit = [pscustomobject]@{
     RunId = $runId
     TenantId = $TenantId.ToString()
+    Account = ConvertTo-CleanString (Get-ObjectPropertyValue -InputObject $context -PropertyName "Account")
+    InputHash = $inputHash
+    ResumeReport = $ResumeReportPath
     ReportPath = $reportPath
     Results = [System.Collections.Generic.List[object]]::new()
     Platforms = @{}
+    Environments = @{}
+    Bots = @{}
+    Identities = @{}
 }
 
 foreach ($row in $normalizedRows) {
     $audit.Platforms[$row.PackageId] = $row.Platform
+    if (-not $VerifyDeleteOnly) {
+        $audit.Environments[$row.PackageId] = $row.EnvironmentId
+        $audit.Bots[$row.PackageId] = $row.BotId
+        $audit.Identities[$row.PackageId] = $row.EntraAgentId
+    }
     $planMessage = if ($VerifyDeleteOnly) {
         "Pendiente de corroborar ausencia del catalogo desde el reporte anterior. No se enviaran escrituras."
     }
@@ -1710,17 +2142,24 @@ foreach ($row in $normalizedRows) {
     Add-ActionResult -Audit $audit -PackageId $row.PackageId -CsvName $row.Name `
         -ActionName $Action -Phase "PLAN" -Result "PLANNED" -Message $planMessage
     $skipMessage = ""
-    if (-not $VerifyDeleteOnly) {
-        if ($Action -eq "Delete" -and -not (Test-DeletePlatform $row.Platform)) {
-            $skipMessage = "Agente omitido: plataforma '$($row.Platform)' fuera del alcance de Delete. Solo se admiten Copilot Studio, Agent Builder y Foundry. No se consultara ni modificara este paquete."
-        }
-        elseif ($Action -eq "Unblock" -and -not (Test-UnblockPlatform $row.Platform)) {
-            $skipMessage = "Agente omitido: Unblock de '$($row.Platform)' deshabilitado en este script por desbloqueos Foundry transitorios. Gestione el desbloqueo desde el portal y compruebe su persistencia. No se consultara ni modificara este paquete."
-        }
+    if ($resumeExcluded.Contains($row.PackageId)) {
+        Add-ActionResult -Audit $audit -PackageId $row.PackageId -CsvName $row.Name `
+            -ActionName $Action -Phase "PLAN" -Result "PREVIOUSLY_ATTEMPTED" `
+            -Message "Se omite por intento previo registrado; revise el reporte de origen y el estado antes de cualquier nuevo cambio."
+        continue
+    }
+    $skipResult = "SKIPPED_PLATFORM"
+    if (-not $VerifyDeleteOnly -and (($Action -eq "Delete" -and (ConvertTo-CanonicalPlatform $row.Platform) -ne "Copilot Studio") -or
+        ($Action -ne "Delete" -and -not (Test-SupportedPlatform $row.Platform)))) {
+        $skipMessage = "Agente omitido: plataforma '$($row.Platform)' fuera del alcance de $Action. No se consultara ni modificara este paquete."
+    }
+    elseif (-not $VerifyDeleteOnly -and $Action -eq "Delete" -and $skipReasons.ContainsKey($row.PackageId)) {
+        $skipMessage = $skipReasons[$row.PackageId]
+        $skipResult = "SKIPPED_IDENTITY"
     }
     if ($skipMessage) {
         Add-ActionResult -Audit $audit -PackageId $row.PackageId -CsvName $row.Name `
-            -ActionName $Action -Phase "PLAN" -Result "SKIPPED_PLATFORM" -Message $skipMessage
+            -ActionName $Action -Phase "PLAN" -Result $skipResult -Message $skipMessage
     }
 }
 
@@ -1750,7 +2189,18 @@ try {
                 GraphStatus = ""
             })
         }
-        if (-not (Wait-PackageDeletion -Items $plan.ToArray() -Audit $audit)) {
+        $verificationFailed = $false
+        for ($offset = 0; $offset -lt $plan.Count; $offset += $BatchSize) {
+            if ($offset -gt 0 -and $BatchPauseSeconds -gt 0) {
+                Start-Sleep -Seconds $BatchPauseSeconds
+            }
+            $last = [math]::Min($offset + $BatchSize, $plan.Count) - 1
+            $verificationItems = @($plan.ToArray()[$offset..$last])
+            if (-not (Wait-PackageDeletion -Items $verificationItems -Audit $audit)) {
+                $verificationFailed = $true
+            }
+        }
+        if ($verificationFailed) {
             throw "La verificacion de $agentCount agentes termino con estados sin confirmar. No se envio ningun DELETE. Revise $reportPath."
         }
         return
@@ -1759,6 +2209,10 @@ try {
     $precheckIndex = 0
     foreach ($row in $precheckRows) {
         $precheckIndex++
+        if ($precheckIndex -gt 1 -and ($precheckIndex - 1) % $BatchSize -eq 0 -and $BatchPauseSeconds -gt 0) {
+            Write-Host "Pausa entre bloques de prevalidacion: $BatchPauseSeconds segundos."
+            Start-Sleep -Seconds $BatchPauseSeconds
+        }
         Write-Host "Prevalidacion: leyendo agente $precheckIndex de $($precheckRows.Count) en Graph [$($row.PackageId)]. Modo: $operationMode."
         $readUri = "https://graph.microsoft.com/$ReadApiVersion/copilot/admin/catalog/packages/$([uri]::EscapeDataString($row.PackageId))"
         $eventParameters = @{
@@ -1771,11 +2225,6 @@ try {
         $diagnostics = @{}
 
         try {
-            if ($requiresFoundryRbac -and (ConvertTo-CanonicalPlatform $row.Platform) -eq "Foundry") {
-                $rbacEvidence = Assert-FoundryOwner -Row $row
-                Add-ActionResult @eventParameters -Result "RBAC_OK" -Message $rbacEvidence
-            }
-
             $response = Invoke-PackageRequest -Method GET -Uri $readUri
             $diagnostics = Get-RequestDiagnostics -Response $response
             $agent = $response.Body | ConvertFrom-Json
@@ -1821,7 +2270,7 @@ try {
             Add-ActionResult @eventParameters @diagnostics -Result "ERROR" -Message $_.Exception.Message
             Write-Warning "Prevalidacion fallida para el agente $precheckIndex de $($precheckRows.Count) '$($row.PackageId)': $($_.Exception.Message)"
 
-            if ($StopOnError) {
+            if ($StopOnError -or $throttleState.Failure -or $serviceFailureState.Failure) {
                 break
             }
         }
@@ -1872,7 +2321,7 @@ try {
     }
 
     if ($Action -eq "Delete") {
-        Write-Warning "Delete conserva una ruta del script original que no figura en el indice publico actual. Es una operacion de prueba sin garantia de disponibilidad."
+        Write-Warning "Delete elimina permanentemente el agente y su identidad Entra asociada. El CSV vincula Title ID con Environment Id/Bot Id; Graph no verifica esa vinculacion. Valide independientemente cada destino."
 
         if (-not $WhatIfPreference) {
             try {
@@ -1895,6 +2344,10 @@ try {
     foreach ($item in $plan) {
         $row = $item.Row
         $null = $attemptedIds.Add($row.PackageId)
+        if ($attemptedIds.Count -gt 1 -and ($attemptedIds.Count - 1) % $BatchSize -eq 0 -and $BatchPauseSeconds -gt 0) {
+            Write-Host "Pausa entre bloques de ejecucion: $BatchPauseSeconds segundos."
+            Start-Sleep -Seconds $BatchPauseSeconds
+        }
         $eventParameters = @{
             Audit = $audit
             PackageId = $row.PackageId
@@ -1904,6 +2357,7 @@ try {
             ActionName = $Action
         }
         $target = "Agente $($attemptedIds.Count) de $($plan.Count); Tenant=$TenantId; $($item.GraphName) [$($row.PackageId)]"
+        if ($Action -eq "Delete") { $target += "; Environment=$($row.EnvironmentId); Bot=$($row.BotId)" }
 
         Write-Host "${operationMode}: $Action del agente $($attemptedIds.Count) de $($plan.Count) [$($row.PackageId)]."
 
@@ -1952,26 +2406,21 @@ try {
                 continue
             }
 
-            $writeUri = "https://graph.microsoft.com/$WriteApiVersion/copilot/admin/catalog/packages/$([uri]::EscapeDataString($row.PackageId))"
-            $method = if ($Action -eq "Delete") { "DELETE" } else { "POST" }
-
-            if ($Action -ne "Delete") {
-                $writeUri += "/$($Action.ToLowerInvariant())"
-            }
-
-            if ($Action -eq "Delete" -and (ConvertTo-CanonicalPlatform $row.Platform) -eq "Foundry") {
-                $rbacEvidence = Assert-FoundryOwner -Row $row
-                Add-ActionResult @eventParameters -Phase "EXECUTE" -Result "RBAC_OK" -Message $rbacEvidence
-            }
+            $writeUri = "https://graph.microsoft.com/$WriteApiVersion/copilot/admin/catalog/packages/$([uri]::EscapeDataString($row.PackageId))/$($Action.ToLowerInvariant())"
+            $method = if ($Action -eq "Delete") { "DELETE Power Platform api-version=1" } else { "POST Graph" }
 
             Add-ActionResult @eventParameters -Phase "EXECUTE" -Result "INTENT" `
                 -Message "Se intentara $method. Si no hay resultado posterior, el desenlace es desconocido; verifique antes de reejecutar."
 
             try {
-                $response = Invoke-PackageRequest -Method $method -Uri $writeUri
+                $response = if ($Action -eq "Delete") {
+                    Invoke-PowerPlatformDelete -Row $row -Authentication $powerPlatformAuthentication
+                } else {
+                    Invoke-PackageRequest -Method POST -Uri $writeUri
+                }
                 $diagnostics = Get-RequestDiagnostics -Response $response
                 $acceptedMessage = if ($Action -eq "Delete") {
-                    "Graph acepto DELETE. No se verificara la ausencia del paquete automaticamente."
+                    "Power Platform devolvio HTTP 204, exito segun la guia version 1. No se realiza verificacion posterior independiente."
                 }
                 else {
                     "Graph acepto la solicitud. Pendiente de verificar el estado."
@@ -1986,17 +2435,17 @@ try {
 
                 $statusCode = Get-HttpStatusCode -ErrorRecord $_
 
-                if ($null -ne $statusCode -and $statusCode -notin @(408, 500, 502, 503, 504)) {
+                if ($null -ne $statusCode -and $statusCode -ge 400 -and $statusCode -lt 500 -and $statusCode -ne 408) {
                     throw
                 }
 
                 $diagnostics = Get-RequestDiagnostics -ErrorRecord $_
                 if ($Action -eq "Delete") {
                     Add-ActionResult @eventParameters @diagnostics -Phase "EXECUTE" -Result "REQUEST_UNCERTAIN" `
-                        -Message "Desenlace de DELETE desconocido. No se repetira ni se verificara automaticamente. Revise el reporte y el servicio antes de reejecutar. Detalle: $($_.Exception.Message)"
+                        -Message "Desenlace de DELETE desconocido. HTTP 504 puede continuar en segundo plano; 200 no confirma el contrato version 1. No se repetira ni verificara automaticamente. Compruebe el agente en Power Platform antes de reejecutar. Detalle: $($_.Exception.Message)"
                     $executionFailed = $true
                     Write-Warning "Resultado de DELETE incierto para '$($row.PackageId)'. No se reenviara ni se consultara el estado automaticamente."
-                    if ($StopOnError) {
+                    if ($StopOnError -or $throttleState.Failure -or $serviceFailureState.Failure) {
                         break
                     }
                     continue
@@ -2021,7 +2470,7 @@ try {
                 $executionFailed = $true
                 Write-Warning "Estado no confirmado para 1 agente '$($row.PackageId)': $($verification.Message) No reejecute sin revisar el reporte y el servicio."
 
-                if ($StopOnError) {
+                if ($StopOnError -or $throttleState.Failure -or $serviceFailureState.Failure) {
                     break
                 }
             }
@@ -2039,7 +2488,7 @@ try {
             Add-ActionResult @eventParameters @diagnostics -Phase "EXECUTE" -Result "ERROR" -Message $_.Exception.Message
             Write-Warning "ERROR: $Action '$($row.PackageId)' - $($_.Exception.Message)"
 
-            if ($StopOnError) {
+            if ($StopOnError -or $throttleState.Failure -or $serviceFailureState.Failure) {
                 break
             }
         }
@@ -2076,7 +2525,7 @@ finally {
     else {
         Write-Host "Resumen de $Action ($operationMode): leidos $agentCount agentes del CSV; validados en Graph: $($plan.Count) agentes."
         if ($Action -eq "Delete") {
-            Write-Host "Delete sin verificacion posterior automatica: ACCEPTED no confirma ausencia; REQUEST_UNCERTAIN indica desenlace desconocido."
+            Write-Host "Delete: HTTP 204 es exito segun la guia; ACCEPTED no es verificacion independiente. REQUEST_UNCERTAIN exige comprobar Power Platform; Graph no prueba eliminacion."
         }
     }
     foreach ($resultGroup in ($lastResults | Group-Object Result | Sort-Object Name)) {
@@ -2098,5 +2547,11 @@ finally {
         ) | Out-String -Width 80 | Write-Host
     foreach ($result in ($lastResults | Where-Object Result -in @("ERROR", "UNCONFIRMED", "REQUEST_UNCERTAIN"))) {
         Write-Host "Detalle [$($result.PackageId)] ($($result.Phase)): $($result.Message)"
+    }
+    if ($Action -in @("Validate", "Block")) {
+        Show-ExecutionSummary -ActionName $Action -LastResults $lastResults
+    }
+    if (-not $VerifyDeleteOnly -and $Action -in @("Validate", "Block", "Delete")) {
+        Export-ActionInventories -Inventory $rows -NormalizedRows @($normalizedRows) -Audit $audit
     }
 }

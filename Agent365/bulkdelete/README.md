@@ -1,6 +1,6 @@
 # Administracion de agentes de Agent 365 desde CSV
 
-[Invoke-Agent365FilteredAction.ps1](./Invoke-Agent365FilteredAction.ps1) permite validar, bloquear, desbloquear o eliminar paquetes de agentes mediante Microsoft Graph, usando un CSV exportado desde **Microsoft 365 admin center > Agents > Registry**.
+[Invoke-Agent365FilteredAction.ps1](./Invoke-Agent365FilteredAction.ps1) permite validar, bloquear y desbloquear paquetes mediante Microsoft Graph, y eliminar agentes de Copilot Studio mediante Power Platform API, usando un CSV exportado desde **Microsoft 365 admin center > Agents > Registry**.
 
 > **Este es un script de prueba, no una solucion certificada para produccion.** Se proporciona tal cual, sin garantias de funcionamiento o idoneidad para un entorno especifico. Debe probarse y validarse en un entorno controlado de no produccion antes de implementarlo o ejecutarlo en produccion.
 
@@ -11,25 +11,81 @@
 
 | Plataforma del agente | `Validate` | `Block` | `Unblock` | `Delete` | `Delete -VerifyDeleteOnly` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Copilot Studio** | Lectura | Habilitado | Habilitado | **Experimental** | Lectura |
-| **Microsoft 365 Copilot Agent Builder** | Lectura | Habilitado | Habilitado | **Experimental** | Lectura |
-| **Microsoft Foundry / Foundry** | **Lectura + RBAC** | Habilitado | **No soportado en el script** | **Experimental + RBAC** | Lectura |
-| **SharePoint** | Lectura | Habilitado | Habilitado | **Omitido** | Lectura |
-| **Otras plataformas no vacias** | Lectura | Habilitado | Habilitado | **Omitido** | Lectura |
+| **Copilot Studio** | Lectura | Habilitado | Habilitado | Power Platform API | Solo catalogo |
+| **Microsoft 365 Copilot Agent Builder** | Lectura | Habilitado | Habilitado | Omitido | Solo catalogo |
+| **Microsoft Foundry / Foundry** | Omitido | Omitido | Omitido | Omitido | Lectura |
+| **SharePoint** | Omitido | Omitido | Omitido | Omitido | Lectura |
+| **Otras plataformas no vacias** | Omitido | Omitido | Omitido | Omitido | Lectura |
 
 **Como interpretar la tabla**
 
 - **Lectura:** consulta y comprueba los datos, sin modificar agentes. `VerifyDeleteOnly` usa un reporte anterior con evidencia de intento de eliminacion, no el CSV de agentes.
-- **RBAC:** para Foundry, `Validate` y `Delete` exigen comprobar **Foundry Owner** activo sobre la cuenta o proyecto correspondiente, directamente o por herencia/grupos. Si falta el rol o no puede comprobarse, el lote no inicia cambios. Tambien aplica a `Delete -WhatIf`; `VerifyDeleteOnly` no requiere este control.
 - **Habilitado:** el script permite intentar la operacion, sujeto a identidad, permisos, confirmaciones y respuesta de Graph. No garantiza soporte del servicio para todas las plataformas.
-- **Experimental:** `Delete` solo se intenta para Studio, Builder y Foundry; su ruta no figura en el indice publico actual consultado. No se garantiza disponibilidad ni soporte oficial para ninguna de esas plataformas.
+- **Power Platform API:** `Delete` intenta la eliminacion permanente del agente de Copilot Studio en su entorno. No es la misma operacion que eliminar el registro desde el centro de administracion.
 - **Omitido / no soportado en el script:** registra `SKIPPED_PLATFORM`, sin consultar ni modificar ese paquete. Tambien aplica a `-WhatIf`; los demas agentes elegibles siguen procesandose.
 - **Alias:** `Agent Builder in Microsoft 365 Copilot` equivale a `Microsoft 365 Copilot Agent Builder`; `Microsoft Foundry` equivale a `Foundry`.
 
-> [!WARNING]
-> **Unblock de Foundry no esta soportado por este script.** En las ejecuciones observadas, Graph acepto el POST con HTTP 204 y devolvio temporalmente `Unblocked`, pero consultas posteriores en **v1.0 y beta** volvieron a mostrar `Blocked`. Por eso se omite la operacion para Foundry y no se declara un desbloqueo confirmado.
->
-> Esto **no demuestra que la API prohiba Unblock para Foundry**: no hay una restriccion oficial por plataforma verificada. Gestiona estos agentes desde el portal y comprueba que el estado persista; el portal tampoco garantiza que no se vuelvan a bloquear.
+> **Alcance:** Validate, Block y Unblock procesan Copilot Studio y Agent Builder. Delete procesa solo Copilot Studio; omite Agent Builder, Foundry y otras plataformas. `VerifyDeleteOnly` consulta el catalogo Graph y no prueba que se haya eliminado un agente de Power Platform.
+
+## Diagrama de funcionamiento
+
+GitHub muestra este bloque Mermaid como un diagrama grafico. Representa el flujo principal desde el CSV; las solicitudes se envian individualmente, con pausas y bloques configurables, **no mediante Graph `$batch`**.
+
+```mermaid
+flowchart TD
+    CSV["CSV exportado y depurado<br/>Solo los agentes que se quieren administrar"]
+    LOCAL["Validacion local<br/>Columnas, IDs, duplicados y tenant esperado"]
+    FILTER["Seleccion por accion y plataforma<br/>Validate / Block / Unblock: Studio y Builder<br/>Delete: solo Studio con IDs requeridos"]
+    AUTH["Comprobar modulo, sesion Graph y permisos<br/>Reutilizar sesion o solicitar autenticacion"]
+    PP["Para Delete con filas elegibles:<br/>autenticacion separada en Power Platform"]
+    AUDIT["Crear reporte incremental<br/>Registrar plan y agentes omitidos"]
+    READ["Prevalidar todos los agentes elegibles<br/>GET Graph: identidad, nombre y estado"]
+    OK{"Prevalidacion sin errores?"}
+    STOP["Cancelar cambios de todo el lote<br/>Registrar errores y pendientes"]
+    ACTION{"Accion?"}
+    VALID["Validate: solo lectura<br/>Clasificar validados, no bloqueados y advertencias"]
+    SIM{"WhatIf?"}
+    DRY["Simular sin modificar agentes<br/>Registrar WHATIF"]
+    CONFIRM{"Confirmacion del operador?<br/>Delete exige ademas ConfirmDelete<br/>y escribir DELETE"}
+    DECLINE["No enviar cambios<br/>Registrar rechazo"]
+    CHECK["Releer en Graph y comprobar identidad<br/>Rechazar cambios respecto del plan"]
+    WRITE{"Operacion?"}
+    STATE{"Block / Unblock:<br/>Ya tiene el estado solicitado?"}
+    NOCHANGE["NO_CHANGE<br/>No enviar escritura"]
+    BLOCK["POST Graph beta<br/>Block / Unblock"]
+    VERIFY["Consultar Graph para verificar el estado<br/>CONFIRMED o UNCONFIRMED"]
+    DELETE["Delete: DELETE Power Platform<br/>HTTP 204: ACCEPTED<br/>Sin verificacion posterior automatica"]
+    REPORT["Salida de la ejecucion<br/>Auditoria incremental y detalle por agente<br/>Inventarios separados: Validate, Block y Delete<br/>Tabla resumen adicional: Validate y Block"]
+
+    CSV --> LOCAL --> FILTER --> AUTH --> PP --> AUDIT --> READ --> OK
+    OK -->|No| STOP --> REPORT
+    OK -->|Si| ACTION
+    ACTION -->|Validate| VALID --> REPORT
+    ACTION -->|Block / Unblock / Delete| SIM
+    SIM -->|Si| DRY --> REPORT
+    SIM -->|No| CONFIRM
+    CONFIRM -->|No| DECLINE --> REPORT
+    CONFIRM -->|Si| CHECK --> WRITE
+    WRITE -->|Block / Unblock| STATE
+    STATE -->|Si| NOCHANGE --> REPORT
+    STATE -->|No| BLOCK --> VERIFY --> REPORT
+    WRITE -->|Delete| DELETE --> REPORT
+
+    classDef input fill:#dbeafe,stroke:#2563eb,color:#111827
+    classDef control fill:#fef3c7,stroke:#d97706,color:#111827
+    classDef readonly fill:#dcfce7,stroke:#16a34a,color:#111827
+    classDef destructive fill:#fee2e2,stroke:#dc2626,color:#111827
+    class CSV,REPORT input
+    class OK,ACTION,SIM,CONFIRM,WRITE,STATE control
+    class READ,VALID,DRY,VERIFY readonly
+    class STOP,DELETE destructive
+```
+
+- Las filas fuera del alcance se auditan como omitidas, sin consultar ni modificar esos agentes. La reanudacion tambien excluye los intentos previos.
+- Un fallo local o de autenticacion inicial detiene el flujo antes de crear la auditoria. Los errores posteriores se registran cuando sea posible; el diagrama no muestra todas las rutas de error.
+- Las escrituras nunca se reintentan automaticamente. Un resultado incierto requiere revision; no hay rollback automatico. `WhatIf` realiza lecturas y genera reportes.
+- `Validate` no garantiza autorizacion para bloquear. Para `Delete`, Graph tampoco verifica la relacion entre `Title ID` y `Environment Id / Bot Id`; hay que comprobarla independientemente.
+- **Modo separado `Delete -VerifyDeleteOnly`:** recibe un reporte historico de DELETE Graph, no el CSV. Solo consulta Graph para corroborar ausencia del catalogo; no elimina agentes ni demuestra eliminacion en Power Platform.
 
 ## Flujo recomendado
 
@@ -37,8 +93,8 @@
 2. Identifica el GUID del tenant correcto y proporciona ese GUID mediante `-TenantId` en cada ejecucion.
 3. Ejecuta `Validate` y revisa todos los resultados antes de continuar.
 4. Simula la accion elegida con `-WhatIf`, por ejemplo `Block -WhatIf` o `Delete -ConfirmDelete -WhatIf`, y revisa el plan y el reporte.
-5. Ejecuta la accion real solo despues de revisar la simulacion. Para Block/Unblock, comprueba `CONFIRMED` o `NO_CHANGE`. Para Delete, `ACCEPTED` solo indica que Graph acepto la solicitud: no hay verificacion posterior automatica. Comprueba el estado en el servicio antes de repetir una eliminacion.
-6. Evalua `Delete` solo en un entorno de prueba y tras comprobar su disponibilidad. No requiere bloquear previamente el agente. No reejecutes operaciones con desenlace incierto sin investigar.
+5. Ejecuta la accion real solo despues de revisar la simulacion. Para Block/Unblock, comprueba `CONFIRMED` o `NO_CHANGE`. Para Delete, comprueba el resultado en Power Platform antes de repetir una eliminacion.
+6. Evalua `Delete` solo en un entorno de prueba y tras comprobar su disponibilidad. Es permanente y puede eliminar tambien la identidad Entra asociada. No reejecutes operaciones con desenlace incierto sin investigar.
 
 Para empezar, desde la carpeta donde guardaste el script y el export:
 
@@ -60,7 +116,7 @@ Sustituye el GUID y el nombre del CSV por los reales. Continua con los [ejemplos
 
 El CSV determina el alcance completo de la operacion. El script no descubre agentes adicionales. Antes de iniciar cambios, todos los paquetes deben superar una prevalidacion de identidad y estado contra Graph.
 
-> La eliminacion afecta al paquete del catalogo. El script no elimina la identidad de Entra ni utiliza `Entra agent ID` como identificador del paquete.
+> La API de eliminacion de Copilot Studio elimina el agente del entorno y tambien puede eliminar su identidad Entra o registro de aplicacion asociado. El `Title ID` no es el `Bot Id`.
 
 ## Carpetas y ejecucion portable
 
@@ -92,10 +148,9 @@ En este ejemplo, se crea `C:\Herramientas\Agent365\Results` si no existe.
 - Conectividad con Microsoft Graph.
 - Licencia de Microsoft Agent 365, requerida por la API.
 - El GUID del tenant esperado, obligatorio mediante `-TenantId`.
-- Para `Validate` y `Delete -VerifyDeleteOnly`: `CopilotPackages.Read.All` o `CopilotPackages.ReadWrite.All`, con el consentimiento correspondiente.
-- Para cambiar agentes: una sesion **Delegated**, una cuenta autorizada y `CopilotPackages.ReadWrite.All`. El script no admite escrituras con una sesion de aplicacion.
-- Para eliminar Foundry: **Foundry Owner**, antes **Azure AI Owner**, activo sobre el proyecto o cuenta correspondiente, o heredado de un ambito padre. Es un requisito de seguridad **del script**, no un requisito universal verificado del endpoint DELETE de Graph.
-- Si el CSV incluye Foundry y ejecutas `Validate` o `Delete`, incluso con `-WhatIf`: **Azure CLI (`az`) con soporte de `az login --skip-subscription-discovery`**, AzureCloud, Graph **Delegated** y `Foundry resource Id` valido en cada fila Foundry. Se reutiliza la sesion Azure con la **misma cuenta y tenant que Graph**; si hace falta autenticar o alinear la cuenta/tenant, se solicita un unico inicio de sesion por ejecucion, sin enumerar ni seleccionar suscripciones. Azure CLI debe poder consultar el usuario autenticado, su pertenencia transitiva a grupos y las asignaciones RBAC del ambito ARM. No se necesita `Az.Resources`.
+- Para `Validate`, `Delete` y `Delete -VerifyDeleteOnly`: `CopilotPackages.Read.All` o `CopilotPackages.ReadWrite.All`, con el consentimiento correspondiente.
+- Para `Block` y `Unblock`: una sesion **Delegated**, una cuenta autorizada y `CopilotPackages.ReadWrite.All`. El script no admite estas escrituras con una sesion de aplicacion.
+- Para `Delete` con filas elegibles: modulo `MSAL.PS`, `-PowerPlatformClientId`, sesiones Graph y Power Platform **Delegated** de la misma cuenta y tenant, y una aplicacion con `CopilotStudio.AdminActions.Invoke` concedido en Power Platform API. La cuenta debe tener uno de los roles que indica la [guia oficial](https://learn.microsoft.com/en-us/microsoft-copilot-studio/admin-api-delete). Tambien se requiere la autenticacion Power Platform con `-WhatIf`. El script solicita el token una vez por ejecucion; no lo renueva automaticamente y rechaza nuevos DELETE si le queda un minuto o menos de vigencia.
 - Permisos para crear o escribir en la ruta de reportes, incluso con `-WhatIf`. No es necesario crear previamente las carpetas.
 - Un export CSV con los identificadores reales de los paquetes.
 
@@ -103,6 +158,7 @@ Si el modulo no esta instalado:
 
 ```powershell
 Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
+Install-Module MSAL.PS -Scope CurrentUser # Solo para Delete
 ```
 
 Los siguientes ejemplos suponen que la ubicacion actual es la carpeta que contiene el script y que el export se llama `agentes.csv`. Sustituye ese nombre por el de tu archivo.
@@ -122,38 +178,11 @@ Si una comprobacion falla, muestra el motivo y no inicia cambios. No instala ni 
 
 La conectividad y el acceso de lectura se comprueban con las consultas autenticadas de prevalidacion, sin descargar `$metadata`. Tambien se realizan con `-WhatIf`. Antes de cada solicitud se comprueba que la sesion siga en el tenant y entorno esperados.
 
-Estas comprobaciones no certifican la licencia, los roles administrativos de Microsoft 365 ni la disponibilidad de los endpoints: Graph evalua cada solicitud. El control especifico de Foundry verifica asignaciones RBAC, no la autorizacion efectiva de una futura eliminacion. Debes verificar que el GUID que proporcionas corresponda al tenant que deseas administrar.
+Estas comprobaciones no certifican la licencia, los roles administrativos de Microsoft 365 ni la disponibilidad de los endpoints: Graph evalua cada solicitud. Debes verificar que el GUID que proporcionas corresponda al tenant que deseas administrar.
 
-### RBAC estricto para Foundry
+### Plataformas omitidas
 
-> [!IMPORTANT]
-> **Foundry Owner es obligatorio para eliminar Foundry con este script.** `Validate` verifica este prerrequisito sin eliminar ni modificar agentes. `Delete` lo verifica en la prevalidacion del lote y nuevamente antes de cada escritura Foundry, para detectar revocaciones posteriores.
-
-El rol se identifica por su **ID oficial `c883944f-8b7b-4483-af10-35834be79c4a`**, no por el nombre mostrado. Se reconoce asi el mismo rol aunque Azure todavia lo llame **Azure AI Owner**. Consulta la [documentacion oficial de RBAC de Foundry](https://learn.microsoft.com/en-us/azure/foundry/concepts/rbac-foundry).
-
-- El ambito se obtiene del ARM ID de `Foundry resource Id`. Si termina en `/projects/<proyecto>/agents/<agente>`, se comprueba el **proyecto padre**, no el agente: el ambito de agente solo se evalua para acceso a su endpoint, no para gestionar el proyecto. Tambien se admiten IDs de cuenta o proyecto.
-- Se consultan las asignaciones mediante **GET directo a ARM**, con API `2022-04-01` y filtro `atScope() and assignedTo('<ID-del-usuario>')`, incluyendo **grupos transitivos y ambitos padres**. Se exige el rol sobre el ambito objetivo o un ancestro, no sobre un recurso diferente ni solo sobre un agente. Se recorren todas las paginas y se valida su endpoint, ambito y filtro antes de consultar cada enlace.
-- Un rol **PIM elegible pero no activado** no satisface el requisito. Activalo antes de ejecutar el script. Las asignaciones con condiciones no evaluadas se rechazan; no se sustituyen por roles `Owner`, `Contributor`, `Foundry Account Owner` o roles personalizados.
-- Si falta Azure CLI, la sesion no coincide, falla la consulta o no hay una asignacion verificable, se registra `PRECHECK / ERROR` y **no se inicia ninguna escritura del lote**, aunque otros agentes pasen su prevalidacion. Un ARM ID ausente o mal formado se rechaza localmente antes de autenticar.
-- Cada comprobacion satisfactoria registra **`RBAC_OK`**, con ID de rol, usuario y ambitos, en el CSV de resultados. No sustituye la validacion de identidad y estado del paquete.
-- Si el rol se revoca antes de una escritura, ese `Delete` no se envia y se registra el error. Los cambios anteriores no se revierten; `-StopOnError` conserva su comportamiento para detener tambien las siguientes operaciones.
-- La autenticacion Azure valida se reutiliza entre comprobaciones. Si falta, requiere renovacion o no coincide con la cuenta/tenant de Graph, se permite **un unico `az login --tenant ... --skip-subscription-discovery`** por ejecucion. Usa credenciales Azure disponibles o solicita interaccion/MFA si es necesario. Se vuelve a comprobar la identidad: si no coincide, se detiene la prevalidacion. Una cancelacion no genera mas ventanas por agente.
-- **No selecciona una suscripcion:** no utiliza `--subscription`, no ejecuta `az account set` ni descubre el catalogo de suscripciones al autenticar. Una sesion de tenant sin suscripcion activa tambien es admisible. No utiliza `az role assignment list` ni `az rest` para el GET, porque pueden buscar la suscripcion del URL en el perfil. El token se obtiene con `az account get-access-token --tenant ... --resource https://management.azure.com/`; PowerShell consulta directamente el recurso del CSV, cuyo ARM ID necesariamente contiene una suscripcion. Eso no cambia ni requiere esa suscripcion en el perfil.
-- **Graph y Azure no comparten el mismo token:** sus audiencias son diferentes. Se reutiliza la autenticacion Azure para la misma identidad de Graph, no el bearer token de Graph contra ARM. No se asignan roles ni se agregan permisos Graph. La comprobacion de asignaciones **no certifica** ausencia de denegaciones, propagacion de permisos, autorizacion de Graph ni eliminacion del recurso de origen.
-- El token ARM permanece **en memoria**, sin escribirlo en reportes ni pasarlo por la linea de comandos. Los GET tienen timeout de 60 segundos y no siguen redirecciones. Un HTTP 403/404 de ARM se informa con su causa y no activa login ni seleccion de suscripcion: verifica el ARM ID y `Microsoft.Authorization/roleAssignments/read`. Consulta la [API oficial para listar asignaciones RBAC](https://learn.microsoft.com/en-us/azure/role-based-access-control/role-assignments-list-rest).
-
-Puedes preparar la sesion Azure manualmente, aunque el script tambien la solicita cuando hace falta. Usa la misma cuenta que Graph, sin seleccionar suscripciones:
-
-```powershell
-az login --tenant '<GUID-del-tenant>' --skip-subscription-discovery
-
-.\Invoke-Agent365FilteredAction.ps1 `
-    -CsvPath '.\agentes.csv' `
-    -TenantId '<GUID-del-tenant>' `
-    -Action Validate
-```
-
-El script no exige que la suscripcion activa de Azure CLI coincida con la del CSV. `Block`, `Unblock` y `Delete -VerifyDeleteOnly` no realizan esta validacion RBAC ni necesitan Azure CLI. Consulta la [autenticacion Azure sin descubrimiento de suscripciones](https://techcommunity.microsoft.com/blog/azuretoolsblog/faster-az-login-introducing---skip-subscription-discovery-and-targeted---subscri/4526116).
+Foundry se omite en las cuatro acciones. No se requiere Foundry Owner ni Foundry resource Id. Agent Builder tambien se omite para `Delete`. Las omisiones se reflejan en el reporte.
 
 ## Formato y validaciones del CSV
 
@@ -164,11 +193,12 @@ El archivo debe estar delimitado por comas e incluir estas columnas:
 | `Title ID` | Identificador del paquete utilizado en las solicitudes a Graph. |
 | `Name` | Nombre que se compara con el devuelto por Graph. |
 | `Status` | Estado del export; se muestra como informacion, no filtra acciones. |
-| `Publisher` | Columna requerida; su valor no se usa como filtro. |
+| `Publisher` | Columna requerida; si tiene valor, debe coincidir exactamente con `publisher` de Graph. |
 | `Publisher Type` | Informativo; no se restringe a `LOB`. La columna sigue siendo requerida. |
-| `Platform` | Valor no vacio; se admiten distintas plataformas y lotes mixtos. Debe coincidir con Graph. |
-| `Entra agent ID` | Dato auxiliar; no se usa como identificador de las solicitudes. Se compara cuando Graph tambien devuelve `agentIdentityId`. |
-| `Foundry resource Id` | Requerida solo para filas Foundry en `Validate` y `Delete`. ARM ID de cuenta, proyecto o agente; determina el ambito Azure para comprobar Foundry Owner. No reemplaza `Title ID`. |
+| `Platform` | Validate, Block y Unblock procesan Copilot Studio y Agent Builder. Delete procesa solo Copilot Studio. Las demas plataformas o valores vacios se omiten. |
+| `Entra agent ID` | Columna requerida; su valor puede estar vacio salvo para Delete. Se compara con `agentIdentityId` de Graph cuando esta disponible. Para Delete debe tener formato GUID y coincidir con Graph. |
+| `Environment Id`, `Bot Id` | Columnas adicionales para Delete de Copilot Studio; las filas sin estos valores se omiten. No se deducen del `Title ID` ni del nombre. Se admite, por ejemplo, un entorno `Default-<GUID>`. |
+| `Foundry resource Id` | No requerida ni utilizada: Foundry queda fuera del alcance. |
 
 Ejemplo con identificadores ficticios, no aptos para ejecutar operaciones reales:
 
@@ -181,17 +211,19 @@ T_ejemplo-002,Agente Demo Dos,Available,Contoso,LOB,Copilot Studio,
 Controles aplicados antes de procesar los agentes:
 
 - El CSV debe contener registros y todas las columnas requeridas.
-- Los `Title ID` no pueden estar vacios ni duplicados y deben cumplir `^T_[A-Za-z0-9-]+$`.
-- Se eliminan espacios al inicio y al final de los valores; `T\_` se normaliza a `T_`.
-- Se rechaza todo el archivo si alguna fila tiene una plataforma vacia. No hay una lista cerrada de tipos de publicador o plataformas permitidos.
-- Durante la validacion local inicial, antes de autenticar y tambien con `-Action Validate`, se advierte si el CSV contiene plataformas distintas de Copilot Studio, Agent Builder o Foundry, reconociendo sus nombres equivalentes. La advertencia indica cantidad de agentes y plataformas fuera del alcance de soporte declarado para eliminacion. No cambia `Validate` ni `Block`. En `Delete`, incluso con `-WhatIf`, esos agentes se omiten antes de consultar Graph y quedan registrados como `SKIPPED_PLATFORM`, sin cancelar los agentes elegibles. `Unblock` omite especificamente Foundry, como se explica en su ejemplo. Las omisiones son politicas del script, no prohibiciones de Graph ni certificaciones de soporte oficial para otras plataformas. No se aplican a `-VerifyDeleteOnly`, que puede comprobar eliminaciones anteriores de cualquier plataforma sin enviar escrituras.
+- Los `Title ID` no pueden estar vacios ni duplicados. Para Studio y Builder se admiten identificadores `T_` y `P_` con el formato esperado. Se usa el valor exacto; nunca se convierte un prefijo en otro.
+- Se eliminan espacios al inicio y al final de los valores para las comprobaciones. No se corrigen prefijos ni caracteres escapados: `T\_` no se convierte a `T_` y se rechaza para plataformas elegibles.
+- Una plataforma vacia o distinta de Studio/Builder se registra como `SKIPPED_PLATFORM`; no se infiere su plataforma ni se consulta Graph.
+- Se muestran las cantidades elegibles y omitidas. El filtro no se aplica a `-VerifyDeleteOnly`, que consulta reportes sin escrituras. La restriccion de plataforma es una politica del script, no una prohibicion de Graph.
 - Se rechazan nombres vacios.
 - Se consultan todos los paquetes antes de modificar cualquiera. Un error de prevalidacion cancela las escrituras del lote completo.
 - Graph debe devolver el mismo `id`, un nombre no vacio, un `type` no vacio, una plataforma no vacia que coincida con el CSV y un `isBlocked` booleano. No se restringen los tipos a `lob` o `custom`, ni las plataformas a `Copilot Studio`, ni se asume una equivalencia con `Publisher Type` del CSV. Se admiten lotes con distintas plataformas. Aceptar un tipo o plataforma no garantiza que Graph admita todas las acciones para ese paquete; los rechazos del servicio se registran como errores. El alcance sigue siendo los paquetes expuestos por esta API, no todos los recursos de sus plataformas de origen.
 - El nombre debe coincidir con `Name`, incluyendo mayusculas y minusculas, salvo que se indique `-SkipNameValidation`. Este parametro nunca permite un nombre ausente en Graph.
 - Se compara tambien `publisher` si el CSV proporciona ese valor.
 - Si el CSV proporciona `Entra agent ID` y Graph devuelve `agentIdentityId`, deben coincidir. Una diferencia real cancela la prevalidacion del lote, incluso con `-SkipNameValidation`.
-- Si Graph omite `agentIdentityId` o lo devuelve nulo o vacio, el dato Entra se trata como informativo: se advierte que no pudo corroborarse y se permite continuar si pasan todos los demas controles. `Validate` devuelve `VALID_WITH_WARNINGS`; las escrituras conservan la advertencia en el reporte. No se afirma que la identidad Entra haya sido verificada.
+- Si Graph omite `agentIdentityId` o lo devuelve nulo o vacio, `Validate` devuelve `VALID_WITH_WARNINGS` y Block/Unblock conservan la advertencia. No se afirma que la identidad Entra haya sido verificada.
+- En `Delete` se exige identidad Entra corroborada en Graph, nombre exacto y los tres IDs presentes y no ambiguos. Se omiten como `SKIPPED_IDENTITY` las filas con datos ausentes, invalidos o duplicados; `-SkipNameValidation` no se admite.
+- **Graph no verifica que `Environment Id` y `Bot Id` correspondan al `Title ID`.** Esa relacion proviene del CSV: comprobala independientemente antes de ejecutar la eliminacion. No infieras la correspondencia por nombre.
 - `Delete` no requiere bloqueo previo: se admiten paquetes bloqueados o no bloqueados, tanto en simulacion como en ejecucion real. Se mantienen los controles previos y las confirmaciones, pero no hay verificacion posterior automatica. El script nunca bloquea automaticamente un paquete para eliminarlo.
 
 Para comparar plataformas, se reconocen explicitamente estas equivalencias, en ambos sentidos:
@@ -217,32 +249,65 @@ Connect-MgGraph `
 Get-MgContext | Select-Object Account, TenantId, Scopes
 ```
 
-Para `Block`, `Unblock` o `Delete` con escrituras, conecta con `CopilotPackages.ReadWrite.All`. `Delete -VerifyDeleteOnly` solo requiere lectura. Si ya existe una sesion de otro tenant o con permisos insuficientes, el script se detiene: **no cambia automaticamente de tenant ni agrega permisos a una sesion existente**. Revisa la cuenta y vuelve a autenticarte explicitamente cuando corresponda.
+Para `Block` y `Unblock`, conecta con `CopilotPackages.ReadWrite.All`. Power Platform requiere autenticacion y permisos separados para eliminar. Si ya existe una sesion Graph de otro tenant o con permisos insuficientes, el script se detiene: **no cambia automaticamente de tenant ni agrega permisos a una sesion existente**.
 
 ### Autenticacion repetida o cancelada
 
 `InteractiveBrowserCredential authentication failed: User canceled authentication` significa que el SDK necesito iniciar sesion o renovar la autenticacion y el proceso interactivo se cancelo. Tener un contexto en `Get-MgContext` no demuestra que su token siga siendo utilizable. La captura por si sola no permite distinguir entre una sesion revocada, problemas del navegador o requisitos de MFA/acceso condicional.
 
-En Microsoft.Graph.Authentication 2.41.2 se comprobo que `Set-MgRequestContext` descarta el cliente HTTP, incluso cuando se asignan los mismos valores. Reconfigurarlo antes y despues de cada consulta recreaba el cliente y su proveedor de autenticacion, favoreciendo solicitudes repetidas de seleccion de cuenta. El script ahora configura reintentos SDK en cero y timeout de 60 segundos una sola vez para todo el lote, reutiliza el cliente entre consultas y escrituras, y restaura los valores originales al terminar, incluso ante errores. Si las opciones ya son las necesarias o todos los agentes se omiten, no las cambia. Esto no evita un inicio de sesion legitimo cuando no hay credenciales utilizables ni elimina MFA.
+El script configura reintentos SDK en cero y timeout de 60 segundos una sola vez para todo el lote, reutiliza el cliente entre consultas y escrituras, y restaura los valores originales al terminar, incluso ante errores. Si las opciones ya son las necesarias o todos los agentes se omiten, no las cambia. Las pruebas offline comprueban ese comportamiento con transporte sintetico, no la reutilizacion de credenciales reales.
+
+La autenticacion repetida tambien se observo con llamadas directas a `Invoke-MgGraphRequest`, fuera del script. Por tanto, reducir la reconfiguracion del cliente no demuestra resolverla y la causa sigue sin confirmar. En las pruebas manuales de esta sesion, el usuario confirmo que la conexion con codigo de dispositivo en una terminal nueva de PowerShell funciono; esto no garantiza el mismo resultado en otros entornos. Hay que distinguir problemas de credenciales, consentimiento o politicas de autenticacion del resultado de la API. Un HTTP 403 tampoco queda resuelto necesariamente por cambiar el metodo de inicio de sesion.
 
 Despues del primer error de autenticacion del SDK o HTTP 401, el script suspende las solicitudes a Graph durante el resto de esa ejecucion. Los agentes pendientes registran errores o verificaciones sin confirmar, sin repetir ventanas de autenticacion por cada agente. No reintenta escrituras ni cambia de cuenta automaticamente. Una nueva ejecucion permite volver a intentarlo despues de reparar la sesion.
 
-Si el navegador falla, restablece la sesion explicitamente con codigo de dispositivo:
+Como alternativa para diagnosticar el inicio de sesion por navegador, abre una terminal nueva de PowerShell 7 y conecta mediante codigo de dispositivo antes de ejecutar el script:
 
 ```powershell
-Disconnect-MgGraph
+Set-MgRequestContext -MaxRetry 0 -ClientTimeout 60
 Connect-MgGraph `
     -TenantId '<GUID-del-tenant>' `
     -Environment Global `
     -Scopes 'CopilotPackages.ReadWrite.All' `
-    -ContextScope CurrentUser `
+    -ContextScope Process `
     -UseDeviceCode `
     -NoWelcome
 ```
 
-Completa el inicio de sesion con el codigo que muestra el SDK. Para solo lectura, puedes usar `CopilotPackages.Read.All`. `CurrentUser` es el alcance persistente predeterminado del SDK; permite reutilizar su cache protegida y no es una garantia de que nunca vuelva a pedir autenticacion. No ejecutes `Disconnect-MgGraph` habitualmente: borra la sesion almacenada. MFA, acceso condicional y las restricciones del flujo de dispositivo siguen aplicandose y no deben deshabilitarse para evitar las solicitudes. Si ya hubo escrituras, revisa el reporte y su estado antes de repetirlas; para Delete puedes usar `-VerifyDeleteOnly`.
+Completa el inicio de sesion con el codigo que muestra el SDK, sin compartirlo. Para solo lectura, puedes usar `CopilotPackages.Read.All`. `Process` limita el contexto al proceso actual; `CurrentUser`, usado por la conexion automatica del script, permite persistir la cache protegida entre sesiones. Ninguno garantiza que nunca vuelva a pedir autenticacion. El codigo de dispositivo es una [alternativa oficial](https://learn.microsoft.com/en-us/powershell/microsoftgraph/authentication-commands?view=graph-powershell-1.0), no una solucion confirmada: MFA, acceso condicional y las restricciones del tenant siguen aplicandose. Si reutilizas una terminal con sesion previa, desconecta explicitamente con `Disconnect-MgGraph` antes de reconectar. Si ya hubo escrituras, revisa el reporte y el estado en el servicio antes de repetirlas. `-VerifyDeleteOnly` solo observa el catalogo Graph: no verifica la eliminacion en Power Platform.
 
 ## Ejemplos de ejecucion
+
+### 0. Conectar mediante codigo de dispositivo
+
+Abre una terminal nueva de **PowerShell 7**, situate en la carpeta del script y conecta antes de ejecutar cualquiera de los ejemplos. Sustituye el GUID por el tenant que administras:
+
+```powershell
+Set-MgRequestContext -MaxRetry 0 -ClientTimeout 60
+
+Connect-MgGraph `
+    -TenantId '<GUID-del-tenant>' `
+    -Environment Global `
+    -Scopes 'CopilotPackages.ReadWrite.All' `
+    -ContextScope Process `
+    -UseDeviceCode `
+    -NoWelcome
+
+Get-MgContext | Format-List TenantId, Environment, AuthType, Scopes
+```
+
+Completa el inicio de sesion en la direccion que indica la consola usando el codigo mostrado, sin compartirlo. Ejecuta las acciones en **esa misma terminal** para reutilizar la sesion.
+
+Esta conexion solicita escritura porque los ejemplos incluyen Block y Unblock. Para ejecutar exclusivamente Validate o lecturas de Graph, puedes usar `CopilotPackages.Read.All`. Si ya conectaste solo con lectura y necesitas bloquear o desbloquear, ejecuta `Disconnect-MgGraph` y repite la conexion con `CopilotPackages.ReadWrite.All`; el script no agrega permisos automaticamente.
+
+| Accion soportada | Ejemplo | Servicio y alcance |
+| --- | --- | --- |
+| `Validate` | [Validar sin modificar](#1-validar-sin-modificar-agentes) | GET Graph; Copilot Studio y Agent Builder. |
+| `Block` | [Bloquear realmente](#3-bloquear-realmente) | POST Graph beta; Copilot Studio y Agent Builder. |
+| `Unblock` | [Desbloquear](#4-desbloquear) | POST Graph beta; Copilot Studio y Agent Builder. |
+| `Delete` | [Eliminar realmente](#6-eliminar-realmente) | DELETE Power Platform; solo Copilot Studio. Requiere ademas aplicacion, permisos y autenticacion Power Platform separados. |
+
+Ejecuta cada ejemplo por separado segun la accion deseada; **no son una secuencia para ejecutar completa**. Los ejemplos reales conservan las confirmaciones de PowerShell. Foundry y las demas plataformas fuera del alcance se omiten.
 
 ### 1. Validar sin modificar agentes
 
@@ -255,28 +320,28 @@ Completa el inicio de sesion con el codigo que muestra el SDK. Para solo lectura
 
 Consulta los paquetes y verifica los nombres. No envia solicitudes de bloqueo, desbloqueo ni eliminacion.
 
-**No necesitas ejecutar `Connect-MgGraph` previamente:** si `Get-MgContext` no devuelve una sesion, `Validate` solicita autenticacion automaticamente en el tenant de `-TenantId`, con `CopilotPackages.Read.All` y contexto persistente `CurrentUser`. Completa el inicio de sesion y MFA si se requieren; despues continua la validacion. Si ya existe una sesion valida, la reutiliza. Una sesion Graph de otro tenant o con permisos insuficientes sigue provocando un error, sin cambiarla automaticamente. Para Foundry se reutiliza o solicita separadamente la autenticacion Azure sin seleccionar suscripciones; no se certifica que un token existente siga vigente.
+Al finalizar `Validate`, ademas del reporte incremental, genera dos CSV en la misma carpeta:
 
-**No siempre aparecera una ventana:** con una sesion existente, la consola informa `Sesion de Graph existente validada: se reutiliza sin forzar autenticacion interactiva.` Incluso al llamar a `Connect-MgGraph`, el SDK puede reutilizar credenciales guardadas y solicitar interaccion solo si la necesita. Una consulta Graph con HTTP 200 confirma que esa solicitud ya se autentico; no demuestra que Azure CLI este conectada ni que el RBAC de Foundry sea suficiente.
+- `Agent365-Validate-<fecha>-<RunId>-Validados.csv`: agentes con resultado `VALID` o `VALID_WITH_WARNINGS`. Una advertencia no se presenta como validacion sin observaciones.
+- `Agent365-Validate-<fecha>-<RunId>-NoValidados.csv`: errores, plataformas omitidas y agentes pendientes por una interrupcion. Los pendientes se marcan `NOT_PROCESSED`; no se confunden con errores devueltos por Graph.
 
-La validacion de Foundry ya no busca la suscripcion del CSV en el perfil Azure CLI. Reutiliza la cuenta/tenant y consulta directamente el ambito ARM. Si es necesario reparar manualmente la sesion, puedes hacerlo sin seleccionar suscripciones:
+Ambos conservan las columnas y los valores del inventario inicial y agregan `ValidationResult`, `ValidationReason` y `ValidationRunId`. Si el inventario ya incluye esas tres columnas de una validacion anterior, se actualizan con el resultado nuevo. La razon incluye el error, advertencia o motivo de omision; el RunId permite correlacionar el inventario con la auditoria. Puedes usar el CSV de validados como entrada para una simulacion posterior, pero no garantiza autorizacion de escritura ni que el estado siga igual.
 
-```powershell
-az login --tenant '<GUID-del-tenant>' --skip-subscription-discovery
-az account show
-```
+Los dos archivos se crean incluso si uno queda sin agentes (conserva los encabezados), con `-WhatIf`, y al finalizar con errores de prevalidacion. No se generan si el CSV es invalido o falla la autenticacion inicial antes de crear el reporte; una terminacion forzada del proceso tampoco garantiza su generacion. No sustituyen la auditoria incremental. Si falla su escritura, se informa el error y se conserva la auditoria disponible. La consola muestra rutas y cantidades.
 
-Si falla la consulta RBAC, revisa el ARM ID, el tenant y los permisos de acceso. Volver a autenticar Graph no concede acceso Azure ni Foundry Owner; el script puede solicitar autenticacion Azure pero nunca asigna roles automaticamente.
+**No necesitas ejecutar `Connect-MgGraph` previamente:** si `Get-MgContext` no devuelve una sesion, `Validate` solicita autenticacion automaticamente en el tenant de `-TenantId`, con `CopilotPackages.Read.All` y contexto persistente `CurrentUser`. Completa el inicio de sesion y MFA si se requieren; despues continua la validacion. Si ya existe una sesion valida, la reutiliza. Una sesion Graph de otro tenant o con permisos insuficientes sigue provocando un error, sin cambiarla automaticamente. Foundry se omite y no solicita autenticacion Azure.
+
+**No siempre aparecera una ventana:** con una sesion existente, la consola informa `Sesion de Graph existente validada: se reutiliza sin forzar autenticacion interactiva.` Incluso al llamar a `Connect-MgGraph`, el SDK puede reutilizar credenciales guardadas y solicitar interaccion solo si la necesita. Una consulta Graph con HTTP 200 confirma que esa solicitud ya se autentico.
 
 Al finalizar `Validate`, incluso si falla la prevalidacion, muestra una **matriz compacta de operaciones** para Agent Builder, Copilot Studio y Foundry:
 
-- **Lectura / Lectura + RBAC:** permiso OAuth de lectura detectado; para Foundry, tambien Foundry Owner comprobado en todos los ambitos de las filas Foundry del CSV.
-- **Intentable:** detecta `CopilotPackages.ReadWrite.All` y autenticacion `Delegated`; para Delete de Foundry exige ademas RBAC verificado para todas esas filas. **No significa autorizado por el servicio**.
+- **Lectura:** permiso OAuth de lectura detectado para Studio y Builder.
+- **Intentable:** detecta `CopilotPackages.ReadWrite.All` y autenticacion `Delegated`. **No significa autorizado por el servicio**.
 - **Sin RW / Delegated req:** falta el permiso OAuth de escritura o el tipo de sesion requerido.
-- **RBAC pendiente:** Foundry Owner no pudo verificarse para todos los agentes Foundry del CSV, o no habia filas Foundry para comprobarlo. Se muestra el contador de agentes verificados; no se extrapola el rol a todo el tenant.
-- **Omitido:** operacion excluida por la politica del script, como Unblock de Foundry.
+- **PP separado:** Delete de Copilot Studio requiere autenticacion y permisos independientes en Power Platform.
+- **Omitido:** operacion excluida por la politica del script, como todas las acciones sobre Foundry.
 
-`Get-MgContext` expone **scopes OAuth, no roles RBAC de Microsoft 365**: la consola indica que estos roles no estan verificados. Solo el RBAC Azure de Foundry utiliza la comprobacion existente con Azure CLI. La matriz reutiliza la sesion y los resultados de prevalidacion, **sin consultas adicionales, autenticaciones ni cambios de permisos**. No habilita operaciones ni evita los controles posteriores; si el lote tiene errores, no deben ejecutarse cambios. Delete conserva su caracter experimental.
+`Get-MgContext` expone **scopes OAuth, no roles RBAC de Microsoft 365**: la consola indica que estos roles no estan verificados. La matriz reutiliza la sesion y los resultados de prevalidacion, **sin consultas adicionales, autenticaciones ni cambios de permisos**. No acredita permisos para Power Platform ni garantiza que una operacion sea autorizada.
 
 ### 2. Simular el bloqueo
 
@@ -292,6 +357,8 @@ Al finalizar `Validate`, incluso si falla la prevalidacion, muestra una **matriz
 
 ### 3. Bloquear realmente
 
+Usa la sesion con `CopilotPackages.ReadWrite.All` del paso 0. Este comando **no es una simulacion**: intenta bloquear los agentes elegibles del CSV y no requiere permisos de Power Platform.
+
 ```powershell
 .\Invoke-Agent365FilteredAction.ps1 `
     -CsvPath '.\agentes.csv' `
@@ -304,20 +371,23 @@ Tras validar todo el lote, se muestran los nombres, identificadores y estados ob
 
 Antes de cada escritura, el paquete se consulta nuevamente. Se rechazan cambios de nombre y de `version` o `lastModifiedDateTime` cuando esas propiedades estaban presentes en la prevalidacion. Si el estado solicitado ya existe, no se envia la escritura.
 
+Al finalizar, revisa la tabla resumen: `Bloqueos confirmados` indica estado bloqueado observado despues del envio y `Ya bloqueados (sin cambios)` indica que no hizo falta escribir. Comprueba los inventarios `Confirmados` y `NoConfirmados`; no reintentes automaticamente resultados inciertos.
+
 ### 4. Desbloquear
+
+Requiere tambien la sesion con `CopilotPackages.ReadWrite.All` del paso 0.
 
 ```powershell
 .\Invoke-Agent365FilteredAction.ps1 `
     -CsvPath '.\agentes.csv' `
     -TenantId '<GUID-del-tenant>' `
-    -Action Unblock
+    -Action Unblock `
+    -StopOnError
 ```
 
 Agrega `-WhatIf` para simular antes de ejecutar la operacion real.
 
-**Unblock de Foundry: no soportado por este script.** Se omiten `Microsoft Foundry` y `Foundry`, sin distinguir mayusculas y minusculas y eliminando espacios externos. Es una excepcion local tras observar respuestas aceptadas y lecturas transitorias `Unblocked` que posteriormente volvieron a `Blocked`; no demuestra una prohibicion de la API. Esos agentes quedan como `SKIPPED_PLATFORM`, con el motivo en `Message`, sin consultas, POST, verificaciones ni confirmaciones para ellos, tambien con `-WhatIf`. Deben gestionarse desde el portal y comprobar que el desbloqueo persista; el portal tampoco garantiza que no se vuelvan a bloquear.
-
-Los demas agentes siguen procesandose con los controles habituales; no se limita `Unblock` solo a Studio o Builder. La consola y el plan cuentan solo los elegibles para actuar y el resumen conserva los omitidos. La omision no activa `-StopOnError`. Si todos son Foundry, se genera el reporte de omisiones y termina sin solicitudes al catalogo. Los prerrequisitos de sesion siguen siendo obligatorios. `Block`, `Validate`, `Delete` y `VerifyDeleteOnly` conservan su comportamiento.
+Unblock, al igual que Validate y Block, solo procesa Copilot Studio y Agent Builder. Foundry y otras plataformas se omiten y auditan sin consultas ni cambios, incluso con `-WhatIf`. Las omisiones no activan `-StopOnError`. Si no queda ningun agente elegible, finaliza sin confirmar acciones ni consultar paquetes. Los prerrequisitos Graph y las comprobaciones locales de integridad del CSV siguen siendo obligatorios.
 
 ### 5. Simular la eliminacion
 
@@ -327,10 +397,11 @@ Los demas agentes siguen procesandose con los controles habituales; no se limita
     -TenantId '<GUID-del-tenant>' `
     -Action Delete `
     -ConfirmDelete `
+    -PowerPlatformClientId '<GUID-de-la-aplicacion>' `
     -WhatIf
 ```
 
-`-ConfirmDelete` es obligatorio incluso con `-WhatIf`. No se requiere bloqueo previo. La simulacion no solicita la palabra de confirmacion ni envia solicitudes de escritura. Solo simula agentes de Copilot Studio, Agent Builder y Foundry; los de otras plataformas quedan como `SKIPPED_PLATFORM`.
+`-ConfirmDelete` es obligatorio incluso con `-WhatIf`. La simulacion no envia escrituras ni solicita la palabra de confirmacion. Para filas elegibles solicita autenticacion delegada de Power Platform y consulta Graph; simula solo Copilot Studio. Otras plataformas quedan como `SKIPPED_PLATFORM`.
 
 El bloqueo previo era una politica preventiva del script, no un requisito de Graph verificado en la documentacion oficial. Esa condicion se retiro tanto de la prevalidacion como de la relectura inmediatamente anterior a la escritura.
 
@@ -344,6 +415,7 @@ Ejecuta esta operacion solo despues de revisar los paquetes de destino, la valid
     -TenantId '<GUID-del-tenant>' `
     -Action Delete `
     -ConfirmDelete `
+    -PowerPlatformClientId '<GUID-de-la-aplicacion>' `
     -StopOnError
 ```
 
@@ -355,16 +427,14 @@ DELETE
 
 Escribe exactamente `DELETE` despues de la prevalidacion contra Graph. No es necesario escribir la cantidad ni el GUID del tenant. La comparacion distingue mayusculas y minusculas. Despues se aplican las confirmaciones de PowerShell para las operaciones.
 
-> `Delete` conserva la ruta del script original, pero esta operacion no figura en el indice publico actual consultado el 23 de noviembre de 2026. No se garantiza su disponibilidad o soporte. El script lo advierte y solo corrobora ausencia del catalogo despues de tres rondas consecutivas con HTTP 404 tanto en `v1.0` como en `beta`. Esto no demuestra una eliminacion permanente ni elimina la identidad Entra.
-
-`Delete` solo procesa filas cuya plataforma sea `Copilot Studio`, `Microsoft 365 Copilot Agent Builder` (alias `Agent Builder in Microsoft 365 Copilot`) o `Foundry` (alias `Microsoft Foundry`), sin distinguir mayusculas y minusculas y eliminando espacios externos. Foundry usa las mismas confirmaciones que Studio y Builder y mantiene su control previo de Foundry Owner; no se elimina mediante una API de Azure ni se afirma que se borren recursos de Foundry. La exclusion de Foundry en `Unblock` sigue vigente. Omite las demas plataformas, como SharePoint, sin consultarlas, eliminarlas ni verificarlas. La consola indica cuantos agentes son elegibles y cuantos se omiten; el plan y las confirmaciones cuentan solo los elegibles. La omision no activa `-StopOnError`. Si no queda ninguno, finaliza con el reporte de omisiones, sin pedir confirmacion. La validacion local del CSV y los prerrequisitos de sesion siguen siendo obligatorios.
+`Delete` solo procesa Copilot Studio. Agent Builder, Foundry y otras plataformas se omiten. Si no queda ninguno elegible, finaliza sin pedir confirmacion de accion ni autenticar Power Platform. La validacion local del CSV y los prerrequisitos Graph siguen siendo obligatorios.
 
 > [!IMPORTANT]
 > **Delete no realiza validacion posterior automatica.** Conserva la prevalidacion del lote y la relectura inmediatamente anterior a cada DELETE. Despues del envio no consulta ese paquete, no espera cinco minutos ni muestra progreso de verificacion. Una respuesta aceptada queda como **`ACCEPTED`**, no `CONFIRMED`. Un timeout o fallo de servidor con desenlace desconocido queda como **`REQUEST_UNCERTAIN`** y provoca un error final, sin reenvio ni reconciliacion automatica. `-StopOnError` detiene tambien los siguientes envios ante ese desenlace incierto.
 
-### 7. Volver a verificar eliminaciones sin repetir DELETE
+### 7. Consultar el catalogo desde reportes historicos
 
-Si quedan agentes pendientes, usa el reporte de la ejecucion anterior:
+Solo para reportes historicos del anterior DELETE de Graph, puedes consultar el catalogo sin repetir la escritura:
 
 ```powershell
 .\Invoke-Agent365FilteredAction.ps1 `
@@ -374,45 +444,69 @@ Si quedan agentes pendientes, usa el reporte de la ejecucion anterior:
     -TenantId '<GUID-del-tenant>'
 ```
 
-Este modo **es opcional y debe ejecutarse explicitamente**; Delete nunca lo inicia automaticamente. **Solo envia GET**: no requiere `-CsvPath` ni admite `-ConfirmDelete` o `-WhatIf`, no solicita la palabra `DELETE` y usa permisos de lectura. Inicia comprobaciones con un limite conjunto de cinco minutos. Crea un reporte nuevo y conserva el original. Tambien puede recibir un reporte generado por una verificacion anterior.
+Este modo **solo envia GET a Graph** y no verifica eliminaciones en Power Platform. Rechaza reportes nuevos de Power Platform. No requiere `-CsvPath` ni admite `-ConfirmDelete` o `-WhatIf`. Crea un reporte nuevo y conserva el original.
 
-Antes de autenticar valida las columnas, un unico `RunId`, el tenant esperado, la accion `Delete`, los identificadores y los nombres. Agrupa por `PackageId` y solo toma agentes con evidencia de un intento (`INTENT`, `ACCEPTED`, `REQUEST_UNCERTAIN`) o de una verificacion previa; excluye los que quedaron unicamente planificados o rechazados antes del envio. Puede volver a comprobar agentes previamente confirmados. Los reportes antiguos sin las columnas nuevas de observaciones tambien son compatibles.
+Antes de autenticar valida las columnas, un unico `RunId`, el tenant esperado y la accion `Delete`. Agrupa por `PackageId` y solo toma agentes con evidencia de un intento (`INTENT`, `ACCEPTED`, `REQUEST_UNCERTAIN`) o de una verificacion previa; valida sus identificadores y nombres. Excluye los que quedaron unicamente planificados, omitidos o rechazados antes del envio.
 
 Un reporte no esta firmado y debe revisarse antes de usarlo. No demuestra por si solo que se ejecuto una eliminacion. Si el paquete aun existe, el modo verifica ID, nombre, tipo y que Graph informe una plataforma no vacia. Los nuevos reportes conservan la plataforma en `CsvPlatform`, que tambien se compara con Graph reconociendo las equivalencias documentadas de Agent Builder y Foundry. Si un mismo paquete tiene plataformas contradictorias en el reporte, se rechaza antes de autenticar. Los reportes antiguos sin esa columna siguen siendo compatibles: solo para los agentes sin plataforma registrada se omite su comparacion, se muestra una advertencia y no se asume Copilot Studio. No se reconstruye el publicador ni la identidad Entra porque los reportes no contienen esos datos. Nunca utiliza el reporte para autorizar nuevas escrituras.
+
+### Reanudar una ejecucion interrumpida
+
+Usa el mismo CSV sin modificar y el reporte completo de la ejecucion anterior:
+
+```powershell
+.\Invoke-Agent365FilteredAction.ps1 `
+    -CsvPath '.\agentes.csv' -TenantId '<GUID-del-tenant>' `
+    -Action Delete -ConfirmDelete -PowerPlatformClientId '<GUID-de-la-aplicacion>' `
+    -ResumeReportPath '.\Results\Agent365-Delete-<fecha>-<RunId>.csv'
+```
+
+El script valida el SHA-256 del CSV, tenant, accion, RunId y plan completo antes de autenticar. Solo vuelve a prevalidar y procesar filas sin `INTENT` previo. Una fila con `INTENT` o `PREVIOUSLY_ATTEMPTED` se omite, aunque su resultado haya sido `ACCEPTED`, `ERROR` o incierto. Revisa manualmente cada intento en Power Platform antes de decidir cualquier nueva eliminacion. `-VerifyDeleteOnly` no comprueba estas eliminaciones. Tambien se admite reanudar `Block` y `Unblock` con un reporte de la misma accion; en esos casos revisa el estado en Graph. La reanudacion crea otro reporte y requiere las confirmaciones normales.
+
+Los reportes anteriores a la columna `InputHash` o sin el plan completo no se pueden usar para reanudar. El hash detecta cambios del CSV, no autentica ni protege el reporte frente a manipulaciones o truncamientos despues del plan. Usa solo un reporte integro y confiable: si faltan eventos de intentos, el script podria repetir una accion. No se admite `-ResumeReportPath` con `Validate` ni `-VerifyDeleteOnly`.
 
 ## Parametros
 
 | Parametro | Predeterminado | Descripcion |
 | --- | --- | --- |
 | `-CsvPath` | Obligatorio para ejecucion normal | Ruta de un archivo CSV existente; no se usa con `-VerifyDeleteOnly`. |
-| `-VerifyDeleteOnly` | Desactivado | Solo para `-Action Delete`. Revalida ausencia desde un reporte anterior, sin enviar escrituras. |
+| `-VerifyDeleteOnly` | Desactivado | Solo para `-Action Delete`. Consulta el catalogo Graph sin escrituras; no verifica la eliminacion en Power Platform. |
 | `-DeleteReportPath` | Obligatorio con `-VerifyDeleteOnly` | Reporte CSV de una eliminacion o verificacion previa, del mismo tenant. |
 | `-TenantId` | Obligatorio | GUID no vacio del tenant esperado; debe coincidir con la sesion. |
 | `-Action` | Obligatorio | `Validate`, `Block`, `Unblock` o `Delete`. |
 | `-ReadApiVersion` | `v1.0` | Version utilizada para consultar los paquetes: `v1.0` o `beta`. Solo `-VerifyDeleteOnly` contrasta ambas versiones al verificar ausencia. |
-| `-WriteApiVersion` | `beta` | Las acciones de escritura exigen `beta`; se rechaza `v1.0` antes de autenticar. |
+| `-WriteApiVersion` | `beta` | Block y Unblock exigen `beta`; indicar `v1.0` detiene esas acciones antes de autenticar. Power Platform usa su propia version de API. |
 | `-ConfirmDelete` | Desactivado | Obligatorio para enviar eliminaciones, incluso en simulacion; no sustituye la palabra de confirmacion ni la confirmacion de PowerShell. No se admite con `-VerifyDeleteOnly`. |
+| `-PowerPlatformClientId` | Sin valor | GUID de la aplicacion con permiso delegado para Power Platform; requerido para Delete si hay agentes elegibles, incluso con `-WhatIf`. |
 | `-AllowAnyInputCount` | Desactivado | Conservado por compatibilidad; sin efecto. |
-| `-SkipNameValidation` | Desactivado | Omite solo la comparacion del nombre del CSV con Graph. Exige nombre no vacio en ambos y mantiene las demas comprobaciones. Se muestra una advertencia antes de ejecutar cambios. |
+| `-SkipNameValidation` | Desactivado | Omite solo la comparacion del nombre del CSV con Graph. No se admite con Delete. |
 | `-StopOnError` | Desactivado | Detiene los siguientes envios ante un error o un DELETE con desenlace incierto, sin verificar las solicitudes ya enviadas. Para `Block` y `Unblock`, tambien detiene los siguientes cambios ante un estado no confirmado. Un error de prevalidacion siempre impide iniciar cambios. Un fallo de auditoria siempre detiene el script. |
+| `-ResumeReportPath` | Sin reanudacion | Reporte completo previo de la misma accion y tenant, generado con el mismo CSV; excluye los intentos previos. |
+| `-BatchSize` | `50` | Numero de agentes por bloque de procesamiento o verificacion, de `1` a `10000`; no usa Graph `$batch`. |
+| `-BatchPauseSeconds` | `5` | Pausa entre bloques, de `0` a `3600` segundos; `0` la desactiva. |
+| `-RequestIntervalSeconds` | `1` | Espera antes de cada solicitud Graph o Delete de Power Platform, de `0` a `60` segundos; `0` la desactiva. No es una cuota oficial ni una garantia contra throttling. |
+| `-VerificationTimeoutSeconds` | `300` | Tiempo base por bloque de `VerifyDeleteOnly`, de `30` a `86400` segundos, mas `6 * agentes del bloque * RequestIntervalSeconds`. No controla Block, Unblock ni Delete normal. |
 | `-ReportFolder` | `Results` junto al script | Se crea automaticamente con sus directorios padres. Una ruta relativa indicada explicitamente se resuelve respecto de la ubicacion actual de PowerShell. |
 | `-WhatIf` | Desactivado | Simula las mutaciones mediante `ShouldProcess`. |
 | `-Confirm` | Segun PowerShell | Controla las confirmaciones de `ShouldProcess`. `-Confirm:$false` no omite la palabra exigida para eliminar. |
 
 ## API utilizada
 
-El script construye las siguientes solicitudes sobre `https://graph.microsoft.com`:
+El script utiliza Microsoft Graph para consultas y cambios de disponibilidad:
 
 | Accion | Metodo | Ruta |
 | --- | --- | --- |
 | Consulta previa y `Validate` | `GET` | `/{ReadApiVersion}/copilot/admin/catalog/packages/{Title ID}` |
 | `Block` | `POST` | `/{WriteApiVersion}/copilot/admin/catalog/packages/{Title ID}/block` |
 | `Unblock` | `POST` | `/{WriteApiVersion}/copilot/admin/catalog/packages/{Title ID}/unblock` |
-| `Delete` | `DELETE` | `/{WriteApiVersion}/copilot/admin/catalog/packages/{Title ID}` |
 
-`Block`, `Unblock` y `Delete` comparten los controles de identidad y las equivalencias documentadas de Agent Builder y Foundry: se aplican en la prevalidacion, inmediatamente antes de escribir y al verificar un paquete que sigue presente. No se cambian las rutas segun la plataforma ni se omiten discrepancias reales. Aceptar una plataforma en el CSV no garantiza que Graph permita todas las acciones sobre ella.
+Para `Delete` de Copilot Studio utiliza Power Platform API:
 
-Las operaciones administrativas dependen de Graph beta y su contrato puede cambiar. Su uso en aplicaciones de produccion no esta soportado segun la documentacion de la API beta. Verifica la disponibilidad y los permisos aplicables antes de ejecutar cambios.
+`DELETE https://api.powerplatform.com/copilotstudio/environments/{EnvironmentId}/bots/{BotId}/api/botAdminOperations?api-version=1`
+
+La guia de eliminacion documenta `api-version=1` y HTTP 204; la referencia REST muestra `2024-10-01` y HTTP 200. Confirma la disponibilidad en un entorno de prueba antes de usarlo. Un HTTP 504 puede indicar que la eliminacion sigue en segundo plano: no repitas el envio sin comprobar primero el estado.
+
+Block y Unblock dependen de Graph beta y su contrato puede cambiar. Su uso en aplicaciones de produccion no esta soportado segun la documentacion de la API beta. La lectura usa Graph v1.0 de forma predeterminada y Delete usa Power Platform, no Graph beta. Verifica la disponibilidad y los permisos aplicables antes de ejecutar cambios.
 
 Antes de invocar el SDK, se valida que la URI absoluta corresponda al catalogo de `graph.microsoft.com` mediante HTTPS. Al SDK se le proporciona solamente la ruta relativa, como `/v1.0/copilot/admin/catalog/packages/{id}`, para conservar su entorno de autenticacion.
 
@@ -422,21 +516,44 @@ Referencias oficiales:
 - [Propiedades del paquete e isBlocked](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/admin-settings/package/resources/copilotpackage).
 - [Block](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/admin-settings/package/copilotpackage-block) y [Unblock](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/admin-settings/package/copilotpackage-unblock).
 - [Indice actual de operaciones](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/admin-settings/package/overview).
-- [Eliminar agentes desde el centro de administracion](https://learn.microsoft.com/en-us/microsoft-agent-365/admin/agent-actions#delete-agents): el procedimiento del portal no incluye un bloqueo previo; no debe confundirse con un contrato confirmado del endpoint `DELETE` utilizado por este script.
+- [Eliminar agentes de Copilot Studio por API](https://learn.microsoft.com/en-us/microsoft-copilot-studio/admin-api-delete) y [referencia REST](https://learn.microsoft.com/en-us/rest/api/power-platform/copilotstudio/bots/delete-copilot-agent).
+- [Inventario de agentes de Copilot Studio](https://learn.microsoft.com/en-us/microsoft-copilot-studio/admin-agent-inventory).
+- [Eliminar agentes desde el centro de administracion](https://learn.microsoft.com/en-us/microsoft-agent-365/admin/agent-actions#delete-agents): es un flujo distinto y documenta eliminacion recuperable durante 30 dias.
 
 ## Reportes y manejo de errores
 
 El script crea `Agent365-{Action}-{yyyyMMdd-HHmmss}-{RunId}.csv` antes de consultar los paquetes. La ruta incluye un GUID para evitar colisiones. Persiste eventos durante la ejecucion y muestra el ultimo evento de cada paquete como resumen.
 
-La consola indica la cantidad de agentes leidos del CSV, el avance de prevalidacion y de ejecucion (`agente N de total`), y el modo: validacion de solo lectura, simulacion o aplicacion de cambios. El resumen final cuenta agentes unicos por su ultimo resultado, no solicitudes HTTP ni filas del reporte. Por ejemplo, una simulacion de tres agentes muestra `Resultado WHATIF: 3 agentes.` y dos DELETE aceptados muestran `Resultado ACCEPTED: 2 agentes.` Solo una verificacion explicita puede producir `CONFIRMED` para Delete. Los errores, agentes no procesados y desenlaces desconocidos se cuentan por separado; no se presentan como eliminaciones confirmadas.
+### Inventarios separados por comando y resultado
 
-Las tablas de consola usan un ancho maximo de 80 caracteres y ajustan los textos largos en varias lineas, sin recortarlos. La entrada muestra agente e ID; el plan agrega el estado. El resumen final muestra solo `Agente` (nombre e ID en lineas separadas), `Resultado` y `HTTP`. Si Graph no devolvio un nombre validado, se muestra el del CSV. Los mensajes completos de `ERROR`, `UNCONFIRMED` y `REQUEST_UNCERTAIN` aparecen debajo de la tabla, con ID y fase. Los campos omitidos de la consola siguen disponibles en el reporte CSV, cuyo formato no cambia.
+Ademas de la auditoria incremental, `Validate`, `Block` y `Delete` desde CSV generan dos inventarios al finalizar, en la misma carpeta. El nombre incluye el comando, fecha y RunId de esa ejecucion:
+
+| Comando | Primer inventario | Segundo inventario |
+| --- | --- | --- |
+| `Validate` | `Agent365-Validate-<fecha>-<RunId>-Validados.csv`: `VALID` y `VALID_WITH_WARNINGS`. | `...-NoValidados.csv`: los demas resultados. |
+| `Block` | `Agent365-Block-<fecha>-<RunId>-Confirmados.csv`: `CONFIRMED` y `NO_CHANGE` (ya estaba bloqueado; no se modifico). | `...-NoConfirmados.csv`: errores, estados inciertos, omitidos, rechazados y pendientes. |
+| `Delete` | `Agent365-Delete-<fecha>-<RunId>-Aceptados.csv`: `ACCEPTED`, solicitudes aceptadas por Power Platform. | `...-NoAceptados.csv`: errores, resultados inciertos, omitidos, rechazados y pendientes. No significa que todos hayan sido rechazados por el servicio. |
+| `Block -WhatIf` / `Delete -WhatIf` | `Agent365-<Block o Delete>-<fecha>-<RunId>-Simulados.csv`: `WHATIF`, sin escrituras. | `...-NoSimulados.csv`: los demas resultados. |
+
+Cada agente aparece en uno solo de los dos archivos, conservando las columnas del inventario de entrada. En `Block` y `Delete` se agregan `ActionCommand`, `ActionResult`, `ActionReason` y `ActionRunId`; las columnas `Validation*` de un inventario validado se conservan. Si ya hay columnas `Action*` con esos nombres, se actualizan para la accion actual. Los reportes de `Validate` mantienen sus columnas `ValidationResult`, `ValidationReason` y `ValidationRunId`.
+
+Los inventarios incluyen motivos de errores y omisiones, y se generan tambien al terminar con errores de prevalidacion o detener el procesamiento. Las entradas sin resultado final quedan como `NOT_PROCESSED`; `INTENT` sin desenlace sigue siendo incierto. Conservan encabezados aunque un grupo quede vacio. La consola muestra las rutas y cantidades. Un error de escritura se informa explicitamente; la auditoria incremental disponible se conserva.
+
+No se generan estos inventarios si falla la validacion local o la autenticacion inicial antes de crear la auditoria, ni se garantizan ante una terminacion forzada. `Unblock` y `Delete -VerifyDeleteOnly` conservan solo su reporte incremental. No uses `NoAceptados` ni `NoConfirmados` para reintentar automaticamente: revisa los resultados inciertos y el estado del servicio antes de repetir una accion.
+
+### Auditoria incremental
+
+La consola indica la cantidad de agentes leidos del CSV, el avance de prevalidacion y de ejecucion (`agente N de total`), y el modo. El resumen final cuenta agentes unicos por su ultimo resultado, no solicitudes HTTP ni filas del reporte. `ACCEPTED` de Delete indica HTTP 204 segun la guia, sin verificacion independiente. `CONFIRMED` en `-VerifyDeleteOnly` historico solo indica ausencia observada del catalogo Graph.
+
+Al finalizar `Validate` y `Block`, incluso con errores durante el procesamiento, aparece una tabla adicional `Concepto / Agentes`. En `Validate` muestra los validados, cuantos estan no bloqueados (disponibles para intentar Block), cuantos ya estan bloqueados y cuantos validados tienen advertencias; estos conteos son subconjuntos, no deben sumarse. Solo usa estados comprobados en Graph, no el estado del CSV. Estar disponible no garantiza autorizacion para bloquear; un error de prevalidacion impide cambios en todo el lote. En `Block` distingue bloqueos confirmados, agentes ya bloqueados, simulaciones y resultados sin confirmar. Ambas tablas incluyen omisiones, errores y agentes no procesados cuando existan. No requieren solicitudes adicionales a las APIs y no aparecen si la ejecucion falla antes de crear la auditoria.
+
+Las tablas de consola usan un ancho maximo de 80 caracteres y ajustan los textos largos en varias lineas, sin recortarlos. La entrada muestra agente e ID; el plan agrega el estado. El resumen final muestra solo `Agente` (nombre e ID en lineas separadas), `Resultado` y `HTTP`. Si Graph no devolvio un nombre validado, se muestra el del CSV. Los mensajes completos de `ERROR`, `UNCONFIRMED` y `REQUEST_UNCERTAIN` aparecen debajo de la tabla, con ID y fase. Los campos omitidos de la consola siguen disponibles en el reporte CSV.
 
 El reporte contiene varias filas por paquete, con las fases `PLAN`, `PRECHECK`, `EXECUTE` y `VERIFY`:
 
-`TimestampUTC`, `RunId`, `TenantId`, `PackageId`, `CsvName`, `GraphName`, `PreviousStatus`, `CurrentStatus`, `Action`, `Phase`, `Result`, `HttpStatus`, `RequestId`, `ClientRequestId` y `Message`.
+`TimestampUTC`, `RunId`, `TenantId`, `Account`, `InputHash`, `ResumeReport`, `ReadApiVersion`, `WriteApiVersion`, `PackageId`, `CsvName`, `GraphName`, `PreviousStatus`, `CurrentStatus`, `Action`, `Phase`, `Result`, `HttpStatus`, `RequestId`, `ClientRequestId` y `Message`.
 
-Solo los reportes de `Delete` agregan `ApiVersion`, `VerificationAttempt`, `VerificationRound`, `Consecutive404`, `SourceReport` y `CsvPlatform`. Cada consulta de verificacion registra hora, version, HTTP e identificadores de correlacion disponibles. `Consecutive404` cuenta rondas completas con ausencia en ambas versiones; en una observacion individual indica las rondas acumuladas antes de completar la ronda actual. `SourceReport` identifica el reporte de entrada en modo de solo verificacion. `CsvPlatform` conserva la plataforma del CSV original; al volver a verificar desde un reporte puede usar su nombre canonico y queda vacia si el reporte antiguo no la incluye. Los formatos y comportamientos de `Validate`, `Block` y `Unblock` no cambian.
+Solo los reportes de `Delete` agregan `ApiVersion`, `VerificationAttempt`, `VerificationRound`, `Consecutive404`, `SourceReport`, `CsvPlatform`, `DeleteBackend`, `EnvironmentId`, `BotId` y `EntraAgentId`. Protege estos identificadores. En la verificacion historica, `Consecutive404` cuenta rondas completas con ausencia en ambas versiones de Graph.
 
 En Delete normal no se generan eventos `VERIFY`; las columnas de verificacion se conservan por compatibilidad con reportes anteriores y con `-VerifyDeleteOnly`.
 
@@ -446,11 +563,13 @@ En Delete normal no se generan eventos `VERIFY`; las columnas de verificacion se
 | `VALID` | Validacion de solo lectura completada. |
 | `VALID_WITH_WARNINGS` | Paquete y estado validados, pero Graph no informo la identidad Entra indicada en el CSV. No bloquea por si solo las acciones. |
 | `PRECHECK_OK` | Paquete validado para el plan; no significa que se haya modificado. |
-| `SKIPPED_PLATFORM` | Desde CSV: plataforma distinta de Copilot Studio, Agent Builder o Foundry en Delete, o Foundry en Unblock. No se consulta ni modifica el paquete. No es un error ni un cambio confirmado. |
+| `SKIPPED_PLATFORM` | Plataforma fuera del alcance de la accion. Delete omite tambien Agent Builder. No se consulta ni modifica ese agente. |
+| `SKIPPED_IDENTITY` | Delete: faltan identificadores, son invalidos o corresponden a destinos duplicados. No se consulta ni elimina ese agente. |
 | `IDENTITY_WARNING` | Advertencia persistida antes de una posible escritura porque no pudo corroborarse la identidad Entra. Los demas controles siguen activos. |
 | `NOT_PROCESSED` | No se intento el cambio por cancelacion del lote o interrupcion previa. |
+| `PREVIOUSLY_ATTEMPTED` | Omitido en reanudacion por un intento anterior; requiere revision manual. |
 | `INTENT` | Intencion persistida antes de enviar una escritura. Sin eventos posteriores, el resultado es desconocido. |
-| `ACCEPTED` | Graph acepto la solicitud; todavia no se ha confirmado el estado. |
+| `ACCEPTED` | El servicio acepto la solicitud; revisa el estado antes de repetirla. |
 | `REQUEST_UNCERTAIN` | Error de transporte o servidor con desenlace incierto. No se repite la escritura. Delete no consulta el estado y termina con error; Block/Unblock mantienen la comprobacion posterior. |
 | `OBSERVED_ABSENT` | Solo Delete: una consulta devolvio HTTP 404; no confirma por si sola la ausencia. |
 | `OBSERVED_PRESENT` | Solo Delete: una consulta aun devuelve el paquete. Reinicia las rondas consecutivas de ausencia. |
@@ -469,15 +588,17 @@ Consideraciones:
 - Los errores locales o de autenticacion pueden ocurrir antes de crear el reporte.
 - Si el proceso termina inesperadamente, los eventos ya exportados permanecen, aunque la ultima escritura del archivo podria quedar incompleta. Revisa cualquier `INTENT` sin desenlace antes de reejecutar.
 - Cada solicitud registra el codigo HTTP real y los identificadores de correlacion disponibles; no se registran tokens.
-- Las lecturas HTTP 429, 500, 502, 503 y 504 permiten hasta tres reintentos adicionales, con espera exponencial y respeto de `Retry-After`. Si el servidor pide esperar mas de 30 segundos, no se reintenta en esa ejecucion.
+- Las lecturas HTTP 429, 500, 502, 503 y 504 permiten hasta tres reintentos adicionales, con espera exponencial y respeto de `Retry-After`. Si la espera supera 30 segundos o se agotan los reintentos, se detienen las solicitudes restantes; respeta el tiempo indicado antes de reanudar.
 - Las escrituras nunca se reintentan automaticamente, ni siquiera ante HTTP 429. Un timeout o determinados fallos de servidor activan verificacion solo para Block/Unblock. En Delete se informa desenlace desconocido, sin consultas posteriores.
-- Para evitar reintentos duplicados, cada solicitud desactiva temporalmente los reintentos del SDK y fija su timeout en 60 segundos. La configuracion previa se restaura en `finally`.
+- Ante HTTP 429 de escritura se detiene el resto de la ejecucion. Para Graph, si la espera calculada es de hasta 30 segundos, se espera antes de terminar; si es mayor, se indica el tiempo. Para Power Platform se informa `Retry-After` cuando esta disponible, sin reintentar.
+- Para evitar reintentos duplicados, se configuran los reintentos del SDK en cero y su timeout en 60 segundos una sola vez antes del procesamiento, solo si hace falta. No se reconfigura el cliente por solicitud. La configuracion previa se restaura en `finally` si se cambio.
 - La verificacion de `Block` y `Unblock` realiza hasta cinco consultas separadas por dos segundos por agente.
 - `Delete` envia las eliminaciones secuencialmente, manteniendo los controles y confirmaciones previos de cada paquete. Finaliza sin consultas posteriores, espera de propagacion ni barra de verificacion. Con `-StopOnError`, un error o desenlace incierto detiene los envios restantes; los anteriores no se verifican ni se revierten.
-- Solo `-VerifyDeleteOnly` inicia una ventana conjunta de cinco minutos, con rondas separadas por cinco segundos y barra `Write-Progress` de tiempo, rondas, consultas y resultados. Se actualiza durante las pausas y entre consultas; una solicitud HTTP en curso puede exceder el limite antes de retornar. No se inician nuevas consultas despues del limite.
+- Solo `-VerifyDeleteOnly` verifica en bloques, con rondas separadas por cinco segundos y barra `Write-Progress`. Cada bloque dispone de `VerificationTimeoutSeconds` segundos base mas tiempo para las seis consultas minimas por agente, segun el intervalo configurado. El plazo se comprueba antes de cada consulta; la pausa de frecuencia, los reintentos o una solicitud en curso pueden excederlo.
 - Cada ronda de `-VerifyDeleteOnly` consulta el mismo `PackageId` en `v1.0` y `beta`. Tres rondas consecutivas con HTTP 404 en ambas versiones producen `CONFIRMED`. Un HTTP 200 reinicia el contador; una discrepancia se audita y sigue pendiente. Los errores de consulta o identidad terminan la verificacion de ese agente como `UNCONFIRMED`. No se consulta el listado completo del catalogo.
-- Un `DELETE` con HTTP 204 finaliza como `ACCEPTED`, sin afirmar ausencia corroborada. La verificacion explicita puede finalizar como `CONFIRMED` o `UNCONFIRMED`; este ultimo provoca error. Revisa el reporte y el servicio antes de repetir cualquier eliminacion.
+- Un `DELETE` con HTTP 204 finaliza como `ACCEPTED`, sin verificacion independiente. Una respuesta 200, 202, 504 u otro resultado incierto se registra como `REQUEST_UNCERTAIN`; comprueba Power Platform antes de repetir. La verificacion historica de Graph no corrobora estas eliminaciones.
 - El lote no es una transaccion. La prevalidacion evita problemas detectables de antemano, pero un fallo posterior puede dejar cambios parciales. No hay rollback automatico.
+- Las pausas son limites locales conservadores, no cuotas oficiales: otras ejecuciones o aplicaciones comparten capacidad y aun puede ocurrir throttling. No garantizan que todas las acciones se completen.
 - La relectura previa reduce el riesgo de cambios concurrentes; no proporciona un bloqueo o una actualizacion condicional atomica.
 - Protege el reporte: contiene nombres e identificadores de agentes y del tenant. No es un registro firmado ni resistente a manipulaciones.
 
@@ -487,9 +608,10 @@ Ejecuta desde esta carpeta:
 
 ```powershell
 .\tests\Invoke-Agent365FilteredAction.Tests.ps1
+.\tests\Invoke-Agent365FilteredAction.PowerPlatform.Tests.ps1
 ```
 
-La suite usa funciones simuladas para Graph y autenticacion, respuestas HTTP locales y reportes temporales que elimina al finalizar. No requiere Pester ni realiza llamadas reales a Graph. Cubre tenant, permisos, prevalidacion completa, identidad incompleta, simulacion, auditoria, reintentos, cambios concurrentes y verificacion posterior. No sustituye las pruebas de integracion en no produccion.
+Las suites usan funciones simuladas para Graph y autenticacion, respuestas HTTP locales y reportes temporales que eliminan al finalizar. No requieren Pester ni realizan llamadas reales a los servicios. Cubren tenant, permisos, prevalidacion completa, identidad incompleta, simulacion, auditoria, reintentos, cambios concurrentes, verificacion posterior de Graph, contratos de Delete Power Platform y conteos de las tablas resumen de Validate y Block. No sustituyen las pruebas de integracion en no produccion.
 
 Para comprobar ademas la compatibilidad con el SDK instalado:
 
@@ -497,7 +619,7 @@ Para comprobar ademas la compatibilidad con el SDK instalado:
 .\tests\Invoke-Agent365FilteredAction.Sdk.Tests.ps1
 ```
 
-Esta segunda suite requiere `Microsoft.Graph.Authentication` y ejecuta sus comandos reales con un transporte HTTP en memoria y un contexto sintetico, sin tokens ni autenticacion real. Comprueba que las solicitudes no alteren el entorno `Global`, que se restaure la configuracion HTTP y que se rechacen destinos no permitidos. Restaura el estado previo del SDK al finalizar.
+Esta suite adicional requiere `Microsoft.Graph.Authentication` y ejecuta sus comandos reales con un transporte HTTP en memoria y un contexto sintetico, sin tokens ni autenticacion real. Comprueba que las solicitudes no alteren el entorno `Global`, que se restaure la configuracion HTTP y que se rechacen destinos no permitidos. Restaura el estado previo del SDK al finalizar. No verifica la cache de credenciales, la ausencia de ventanas de autenticacion, los permisos efectivos ni la eliminacion real de agentes.
 
 ## Solucion de problemas
 
