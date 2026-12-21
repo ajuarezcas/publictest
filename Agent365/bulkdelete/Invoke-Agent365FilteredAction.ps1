@@ -2,7 +2,7 @@
 
 <#
 .SYNOPSIS
-Valida, bloquea, desbloquea o elimina los agentes incluidos en un
+Valida, bloquea o desbloquea los agentes incluidos en un
 CSV exportado desde Microsoft 365 admin center > Agents > Registry.
 
 .DESCRIPTION
@@ -21,20 +21,15 @@ Controles incluidos:
 - Compara el Name del CSV con el package actual.
 - Advierte si Graph omite la identidad Entra; rechaza identidades diferentes.
 - Permite Validate, Block y Unblock para Copilot Studio y Agent Builder.
-- Delete solo admite Copilot Studio mediante la API de Power Platform.
+- La eliminacion de agentes no esta disponible en este script.
 - Omite y audita las demas plataformas, incluida Foundry, sin consultas ni cambios.
 - Soporta -WhatIf.
-- DELETE requiere -ConfirmDelete.
-- DELETE requiere que el usuario escriba la palabra DELETE como confirmación.
-- DELETE no requiere bloqueo previo del paquete.
 - Persiste un reporte incremental, incluso con -WhatIf.
-- Validate, Block y Delete exportan inventarios separados por resultado y comando.
+- Validate y Block exportan inventarios separados por resultado y comando.
 - Limita la frecuencia y procesa bloques configurables sin usar Graph $batch.
 - Permite reanudar solo entradas sin un intento previo de escritura.
-- Verifica el estado despues de Block y Unblock; Delete no tiene verificacion posterior automatica.
+- Verifica el estado despues de Block y Unblock.
 - Reintenta solo lecturas transitorias, nunca escrituras.
-- Delete elimina permanentemente el agente y tambien su identidad Entra asociada
-  (o el registro de aplicacion heredado).
 - No utiliza "Entra agent ID" como identificador del package.
 
 .NOTES
@@ -58,28 +53,11 @@ script pueden estar disponibles mediante Microsoft Graph beta y su
 contrato puede cambiar.
 
 Indique siempre -TenantId con el GUID del tenant esperado.
-Validate, Delete y VerifyDeleteOnly solicitan CopilotPackages.Read.All; Block y Unblock
-requieren CopilotPackages.ReadWrite.All y autenticacion Delegated. Delete requiere
-MSAL.PS, -PowerPlatformClientId y autenticacion delegada separada, con
-CopilotStudio.AdminActions.Invoke concedido a la aplicacion Power Platform API.
-El usuario debe ser administrador global, de IA o de Power Platform. El servicio
-comprueba el rol; este script no lo verifica ni concede permisos.
+Validate solicita CopilotPackages.Read.All; Block y Unblock requieren
+CopilotPackages.ReadWrite.All y autenticacion Delegated.
 Con -WhatIf no se modifican agentes, pero se escribe el reporte.
 La carpeta Results se crea junto al script si no existe.
 ReportFolder permite otra ruta; sus carpetas faltantes se crean.
-
-Delete usa la guia admin-api-delete: api-version=1 y HTTP 204. La referencia
-describe api-version=2024-10-01 y HTTP 200; no se presupone que 200 confirme
-el resultado de la version 1. Un 504 puede continuar en segundo plano.
-El export es la fuente de la asociacion Environment Id/Bot Id al Title ID;
-Graph no confirma esa asociacion. Revise independientemente el export antes de
-eliminar. Graph debe corroborar la identidad Entra y el nombre del paquete.
-Referencia: https://learn.microsoft.com/en-us/microsoft-copilot-studio/admin-api-delete
-Ejemplos P_/T_: https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/admin-settings/package/copilotpackagedetail-get
-VerifyDeleteOnly permite verificar explicitamente desde DeleteReportPath sin escrituras:
-exige tres rondas consecutivas con HTTP 404 en v1.0 y beta para corroborar
-ausencia historica del catalogo Graph, no eliminacion en Power Platform ni purga.
-No acepta reportes nuevos de Power Platform.
 
 Ejecute primero:
   -Action Validate
@@ -90,10 +68,7 @@ Después:
 Después:
   -Action Block
 
-Para eliminar, simule primero:
-  -Action Delete -ConfirmDelete -PowerPlatformClientId <GUID> -WhatIf
-
-Delete no requiere ejecutar Block previamente.
+La eliminacion se realiza fuera de este script; consulte el README.
 #>
 
 [CmdletBinding(
@@ -138,8 +113,7 @@ param(
     [ValidateSet(
         "Validate",
         "Block",
-        "Unblock",
-        "Delete"
+        "Unblock"
     )]
     [string]$Action,
 
@@ -577,7 +551,7 @@ function Show-ValidateOperationMatrix {
             Validate = $(if ($supported) { $readState } else { "Omitido" })
             Block = $(if ($supported) { $writeState } else { "Omitido" })
             Unblock = $(if ($supported) { $writeState } else { "Omitido" })
-            Delete = $(if ($platform.Platform -eq "Copilot Studio") { "PP separado" } else { "Omitido" })
+            Delete = "No soportado"
         }
     }
 
@@ -595,7 +569,7 @@ function Show-ValidateOperationMatrix {
     ) | Out-String -Width 80 | Write-Host
     Write-Host "Sin RW: falta CopilotPackages.ReadWrite.All. Delegated req: requiere sesion Delegated."
     Write-Host "Intentable: prerrequisitos detectados; no garantiza autorizacion del servicio."
-    Write-Host "Delete requiere autenticacion y permisos separados en Power Platform; el rol no se verifica aqui."
+    Write-Host "Delete no esta disponible en el script para ninguna plataforma."
     if ($PreflightFailed) {
         Write-Host "Lote con errores de prevalidacion: no ejecutar cambios." -ForegroundColor Yellow
     }
@@ -1003,7 +977,7 @@ function Assert-GraphPrerequisites {
     $graphSessionReused = $null -ne $graphContext
 
     if ($null -eq $graphContext) {
-        Write-Host "No hay sesion de Graph. Se solicitara autenticacion automaticamente para $Action en el tenant $TenantId con $requiredScope."
+        Write-Host "No hay sesion de Graph. Se solicitara autenticacion automaticamente para $Action en el tenant $TenantId con $requiredScope mediante codigo de dispositivo."
         Write-Host "El SDK puede reutilizar credenciales guardadas; solicitara interaccion solo cuando sea necesario."
 
         Connect-MgGraph `
@@ -1011,7 +985,8 @@ function Assert-GraphPrerequisites {
             -Environment Global `
             -Scopes $requiredScope `
             -ContextScope CurrentUser `
-            -NoWelcome
+            -UseDeviceCode `
+            -NoWelcome | ForEach-Object { Write-Host $_ }
 
         $graphContext = Get-MgContext
     }
@@ -2015,7 +1990,7 @@ if (-not $VerifyDeleteOnly) {
         $platformsOutsideScope = ($agentsOutsideScope.Platform | Sort-Object -Unique) -join ", "
         Write-Warning (
             "Plataformas fuera del alcance del script: $($agentsOutsideScope.Count) de $agentCount agentes del CSV ($platformsOutsideScope). " +
-            "Delete solo procesa Copilot Studio; Validate, Block y Unblock tambien admiten Agent Builder. " +
+            "Validate, Block y Unblock admiten Copilot Studio y Agent Builder. " +
             "Se omiten las demas plataformas sin consultar Graph ni Azure. Esta es una politica del script, no una restriccion de Graph."
         )
     }
